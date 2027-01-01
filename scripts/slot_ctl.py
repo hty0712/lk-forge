@@ -177,6 +177,80 @@ def run_stg1(
             pass
 
 
+# ---- EVT_REMOTE_CMD (7) host helper -------------------------------------
+REMOTE_CMD_PING = 0x1
+REMOTE_CMD_STATUS = 0x3
+REMOTE_CMD_UI_STATE = 0x4
+REMOTE_CMD_EXPDB_BASE = 0x100
+
+REMOTE_ALIASES = {
+    "ping": REMOTE_CMD_PING,
+    "status": REMOTE_CMD_STATUS,
+    "ui": REMOTE_CMD_UI_STATE,
+    "ui-state": REMOTE_CMD_UI_STATE,
+}
+
+
+def _parse_u32_token(raw: str, *, what: str) -> int:
+    """Strict `0x<hex>` / decimal -> u32 (fail-closed before touching fastboot)."""
+    t = raw.strip()
+    if not t:
+        raise ValueError(f"{what}: empty value")
+    if t.lower().startswith("0x"):
+        if len(t) - 2 > 8 or not t[2:]:
+            raise ValueError(f"{what}: invalid 32-bit hex value {raw!r}")
+        val = int(t, 16)
+    elif t.isdigit():
+        val = int(t, 10)
+    else:
+        raise ValueError(f"{what}: invalid value {raw!r}")
+    if not (0 <= val <= 0xFFFFFFFF):
+        raise ValueError(f"{what}: {raw!r} out of u32 range")
+    return val
+
+
+def parse_remote_arg(raw: str) -> int:
+    """Map `ping|status|ui|expdb:<page>|0x<hex>|decimal` to an EVT_REMOTE_CMD u32.
+
+    The device side is the authority on sub-command support and on the `expdb`
+    page bound: an unsupported / out-of-range value comes back as a declined
+    dispatch (`LKF: rcmd declined`) rather than being silently accepted here.
+    """
+    t = raw.strip()
+    if not t:
+        raise ValueError("remote: empty argument")
+    low = t.lower()
+    if low in REMOTE_ALIASES:
+        return REMOTE_ALIASES[low]
+    for prefix in ("expdb:", "expdb-page:", "expdb_page:"):
+        if low.startswith(prefix):
+            page = _parse_u32_token(t[len(prefix):], what="expdb page")
+            if page > 0xFFFFFFFF - REMOTE_CMD_EXPDB_BASE:
+                raise ValueError(f"expdb page {page} out of range")
+            return REMOTE_CMD_EXPDB_BASE + page
+    val = _parse_u32_token(t, what="remote")
+    if val == 0:
+        raise ValueError("remote: command 0 is not a defined EVT_REMOTE_CMD")
+    return val
+
+
+def run_fb_cmd(fb: Path, serial: str, args: list[str], timeout: int = 30) -> tuple[int, str]:
+    """Run one fastboot command and return (rc, merged output)."""
+    cmd = [str(fb), "-s", serial, *args]
+    try:
+        p = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return 2, f"[timeout] {' '.join(cmd)}"
+    return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
+
+
 def _apply_bit(flags: int, bit: int, choice: str | None) -> int:
     if choice is None:
         return flags
@@ -381,6 +455,16 @@ def main(argv: list[str] | None = None) -> int:
     p_fb.add_argument("--wait-ms", type=int, default=15000,
                       help="Interactive key-polling idle timeout in ms for style=pro (0=draw once & return)")
 
+    p_rem = sub.add_parser(
+        "remote",
+        help="Dispatch EVT_REMOTE_CMD (7) with `oem stg1 remote 0x<hex>`",
+    )
+    p_rem.add_argument(
+        "remote_arg",
+        help="ping | status | ui | expdb:<page> | 0x<hex> | <decimal> "
+             "(device answers through fastboot INFO lines)",
+    )
+
     p_run = sub.add_parser("run", help="Run slot module via POLICY + SLTX loader")
     p_run.add_argument("--timeout", type=int, default=60, help="Host fastboot wait timeout in seconds")
 
@@ -468,6 +552,20 @@ def main(argv: list[str] | None = None) -> int:
         if a.style != "xaga":
             pkg = pack_slot_module(body)
         pl = build_slotwrite_payload(syms, SLTX_DEFAULT_OFF, pkg, part=work_slot)
+    elif a.cmd == "remote":
+        try:
+            cmd_val = parse_remote_arg(a.remote_arg)
+        except ValueError as exc:
+            print(f"ERROR: {exc}")
+            return 2
+        print(
+            f"[slot_ctl] remote {a.remote_arg!r} -> EVT_REMOTE_CMD 0x{cmd_val:X}"
+        )
+        rc, out = run_fb_cmd(
+            fb, a.serial, ["oem", "stg1", f"remote 0x{cmd_val:x}"], timeout=30
+        )
+        print(out)
+        return rc
     elif a.cmd == "run":
         pl = build_slotrun_payload(syms, part=work_slot)
         timeout = a.timeout

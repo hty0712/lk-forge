@@ -28,6 +28,9 @@ What this module emits (mirror = 镜区, zero business logic):
      `mt_boot_init`, bin 0xC9D8): crash catch + POLICY ticket / AUTO_BOOT
      channels, fail-closed into fastboot.  Stock non-zero boot modes (META,
      FACTORY, RECOVERY, KPOC, boot-menu picks) pass through untouched.
+  7. L1 remote control @ bin 0xA00 (`oem stg1 remote 0x<hex>`, strict parse) ->
+     EVT_REMOTE_CMD (7); the mirror also publishes `partition-size:expdb` so the
+     standard `fastboot fetch expdb` works (LK's partition table omits expdb).
 
 Stage B1 intentionally does NOT wire the logo / tick (fastboot menu) entries, the
 `oem stg1` hot-update command, `fetch:` readback or RAM `fastboot boot`: those need
@@ -62,6 +65,8 @@ LOADER_MAX = 0x00F00 - BIN_LOADER
 BIN_GUARD_LOG = 0x00F00          # 0xF00..0x1000 (256 B max): guard_puts helper
 BIN_FBGATE = 0x00800             # 0x800..0xF00: L0 forced-fastboot gate
 FBGATE_MAX = 0x00F00 - BIN_FBGATE
+BIN_REMOTE = 0x00A00             # 0xA00..0xF00: `oem stg1 remote <hex>` -> EVT_REMOTE_CMD
+REMOTE_MAX = 0x00F00 - BIN_REMOTE
 BIN_DEBUG_WRITE = 0x84800        # __debug_stdio_write(fp, buf, len): print callbacks (log_store->expdb) + dputc
 BIN_DPUTC = 0x8691C              # 0x8691C..0x86B00 (484 B max): dputc + banner dispatch
 DPUTC_MAX = 0x86B00 - BIN_DPUTC
@@ -87,6 +92,11 @@ MENU_KEY_OFF = 0x68
 BIN_FBOOT = 0x02100              # 0x2100..0x2400: `boot` RAM fastboot-boot forwarding stub
 FBOOT_MAX = 0x2400 - BIN_FBOOT
 EVT_FASTBOOT_BOOT = 5            # slot event number for a staged RAM boot image
+EVT_REMOTE_CMD = 7               # host remote control (L1): PING/STATUS/UI/EXPDB
+EXPDB_PART_SIZE = 0x8000000      # xaga `expdb` = 128 MiB; LK's partition table
+#                                  does not publish it, so the mirror publishes
+#                                  `partition-size:expdb` itself (host `fastboot
+#                                  fetch expdb` needs it before it will fetch)
 
 # ---------------------------------------------------------------- hook anchors
 # (call-site bin, original target bin); every expect/write is an AArch64 `bl`.
@@ -692,7 +702,9 @@ boot_banner_dispatch:
 slot_event_dispatch:
     stp x29, x30, [sp, #-0x20]!
     str x19, [sp, #0x10]
-    mov w4, w0                            // x4 = arg (boot_mode)
+    mov w4, w0                            // x4 = arg (boot_mode / remote cmd)
+    mov w0, #0                            // fail-closed default: "not handled"
+                                          // (the slot's blr result overwrites it)
     adrp x19, #{VA_UI_STATE & ~0xFFF}
     add  x19, x19, #{VA_UI_STATE & 0xFFF}
     ldr  w8, [x19, #0x00]
@@ -750,7 +762,7 @@ reboot_ticket_dispatch:
     return code
 
 
-def build_stg1() -> bytes:
+def build_stg1(expdb_part_size: int = EXPDB_PART_SIZE) -> bytes:
     """Assemble the `oem stg1` register trampoline + handler at bin@BIN_STG1.
 
     Registration: replaces the `bl fastboot_register` for `download:` inside
@@ -798,6 +810,9 @@ stg1_register:
     adr x0, s_max_fetch
     adr x1, s_max_fetch_val
     bl #{ALIAS + BIN_FASTBOOT_PUBLISH}     // publish max-fetch-size
+    adr x0, s_pub_expdb
+    adr x1, s_pub_expdb_val
+    bl #{ALIAS + BIN_FASTBOOT_PUBLISH}     // publish partition-size:expdb
     {_mov64("x1", ALIAS + BIN_FBOOT)}
     adr x0, s_boot_pfx
     mov w2, #1
@@ -826,7 +841,13 @@ stg1_arg:
     cmp w8, #0x72                          // 'r'
     b.ne stg1_usage
     ldrb w8, [x19, #1]
-    cbnz w8, stg1_usage                    // only bare `r` is accepted
+    cbz w8, stg1_go                        // bare `r` = stage-and-run
+    cmp w8, #0x65                          // 'e' -> "remote 0x..." (EVT_REMOTE_CMD)
+    b.ne stg1_usage
+    mov x0, x19
+    bl #{ALIAS + BIN_REMOTE}
+    b stg1_ret
+stg1_go:
     cbz x20, stg1_bad
     cmp w21, #0x20
     b.lo stg1_bad
@@ -951,6 +972,8 @@ s_fetch_pfx: .asciz "fetch:"
 s_boot_pfx: .asciz "boot"
 s_max_fetch: .asciz "max-fetch-size"
 s_max_fetch_val: .asciz "0xfff"
+s_pub_expdb: .asciz "partition-size:expdb"
+s_pub_expdb_val: .asciz "{expdb_part_size:x}"
 s_ok:       .asciz "LKF: stg1 ok"
 s_bad:      .asciz "LKF: stg1 bad payload"
 s_usage:    .asciz "LKF: stg1 r"
@@ -962,6 +985,135 @@ s_usage:    .asciz "LKF: stg1 r"
     blob = bytes(enc)
     if len(blob) > STG1_MAX:
         raise ValueError(f"stg1 blob {len(blob)} B > {STG1_MAX} B")
+    return blob
+
+
+def build_remote_cmd(slot_dispatch_bin: int) -> bytes:
+    """Assemble the `oem stg1 remote <hex>` parser + EVT_REMOTE_CMD dispatch at
+    bin@BIN_REMOTE.
+
+    Contract (same as the Z8/Y7s slot ABI so host tooling is portable):
+
+        oem stg1 remote 0x<1..8 hex digits>
+
+    Strict parse (leading/trailing spaces allowed, `0x`/`0X` prefix required,
+    1..8 digits so the value always fits u32, nothing else).  The parsed value is
+    handed to the resident slot module as EVT_REMOTE_CMD (7); the slot answers
+    through `fastboot_info` (PING -> `REMOTE:PONG_A64`, STATUS ->
+    `REMOTE:STATUS_A64`, UI_STATE -> `UI:*`, `>= 0x100` -> one sanitised 64 B
+    `expdb` page) and its non-zero return becomes `fastboot_okay`.  Anything
+    else is fail-closed: a bad line answers `LKF: stg1 remote 0x<hex>`, and a
+    declined / slot-not-loaded dispatch answers `LKF: rcmd declined`.
+    """
+    src = f"""
+remote_entry:                          // x0 = arg ("remote 0x...")
+    stp x29, x30, [sp, #-0x30]!
+    stp x19, x20, [sp, #0x10]
+    str x21, [sp, #0x20]
+    mov x19, x0
+re_skip:
+    ldrb w8, [x19]
+    cmp w8, #0x20
+    b.ne re_lit
+    add x19, x19, #1
+    b re_skip
+re_lit:                                // literal "remote"
+    adr x9, s_remote
+    mov w10, #6
+re_lit_lp:
+    ldrb w8, [x19], #1
+    ldrb w11, [x9], #1
+    cmp w8, w11
+    b.ne re_bad
+    subs w10, w10, #1
+    b.ne re_lit_lp
+    ldrb w8, [x19]
+    cmp w8, #0x20
+    b.ne re_bad                        // "remote" must be followed by a space
+re_sp:
+    ldrb w8, [x19]
+    cmp w8, #0x20
+    b.ne re_pfx
+    add x19, x19, #1
+    b re_sp
+re_pfx:                                // require the 0x / 0X prefix
+    cmp w8, #0x30
+    b.ne re_bad
+    ldrb w8, [x19, #1]
+    orr w8, w8, #0x20
+    cmp w8, #0x78
+    b.ne re_bad
+    add x19, x19, #2
+    mov w20, #0                        // accumulated u32
+    mov w21, #0                        // digit count
+re_dig:
+    ldrb w8, [x19]
+    cbz w8, re_end
+    cmp w8, #0x20
+    b.eq re_end
+    cmp w8, #0x30
+    b.lo re_bad
+    cmp w8, #0x39
+    b.le re_dec
+    orr w9, w8, #0x20
+    cmp w9, #0x61
+    b.lo re_bad
+    cmp w9, #0x66
+    b.hi re_bad
+    sub w8, w9, #0x57                  // 'a'..'f' -> 10..15
+    b re_acc
+re_dec:
+    sub w8, w8, #0x30                  // '0'..'9' -> 0..9
+re_acc:
+    cmp w21, #8
+    b.hs re_bad                        // more than 8 digits cannot fit u32
+    lsl w20, w20, #4
+    orr w20, w20, w8
+    add w21, w21, #1
+    add x19, x19, #1
+    b re_dig
+re_end:
+    cbz w21, re_bad                    // at least one digit is required
+re_tail:
+    ldrb w8, [x19], #1
+    cbz w8, re_go
+    cmp w8, #0x20
+    b.eq re_tail                       // trailing spaces only
+    b re_bad
+re_go:
+    mov w0, w20
+    mov w3, #{EVT_REMOTE_CMD}
+    bl #{ALIAS + slot_dispatch_bin}
+    cbz w0, re_declined
+    adr x0, s_ok
+    bl #{ALIAS + BIN_OKAY}
+    b re_ret
+re_declined:
+    adr x0, s_dec
+    bl #{ALIAS + BIN_FASTBOOT_FAIL}
+    b re_ret
+re_bad:
+    adr x0, s_usage
+    bl #{ALIAS + BIN_FASTBOOT_FAIL}
+re_ret:
+    ldr x21, [sp, #0x20]
+    ldp x19, x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x30
+    ret
+
+    .balign 4
+s_remote: .asciz "remote"
+s_ok:     .asciz "LKF: rcmd ok"
+s_dec:    .asciz "LKF: rcmd declined"
+s_usage:  .asciz "LKF: stg1 remote 0x<hex>"
+    .balign 4
+"""
+    enc, _ = _KS.asm(src, addr=ALIAS + BIN_REMOTE)
+    if enc is None:
+        raise RuntimeError("failed to assemble remote_entry")
+    blob = bytes(enc)
+    if len(blob) > REMOTE_MAX:
+        raise ValueError(f"remote_entry {len(blob)} B > {REMOTE_MAX} B")
     return blob
 
 
@@ -1648,6 +1800,12 @@ def emit_all_xaga_patches(
         "write": menu_blob.hex(),
     }
     fbboot_blob = build_fbboot_hook(slot_dispatch_bin, BIN_FBOOT)
+    remote_blob = build_remote_cmd(slot_dispatch_bin)
+    out["remote_cmd_0xA00"] = {
+        "body_off": BIN_REMOTE,
+        "expect": bytes(len(remote_blob)).hex(),
+        "write": remote_blob.hex(),
+    }
     fbgate_blob = build_fbgate(work_slot=work_slot)
     out["fbgate_0x800"] = {
         "body_off": BIN_FBGATE,

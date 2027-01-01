@@ -57,7 +57,7 @@ slot_c/
 | `4` | `EVT_BOOT_BANNER` | 进入 Linux 之前；按 `POLICY_FLAG_MODE_BANNER` / `POLICY_FLAG_BOOT_BANNER` 决定是否输出启动横幅 |
 | `5` | `EVT_FASTBOOT_BOOT` | 收到 `fastboot boot` 载荷；参考实现校验完整 8 字节 `ANDROID!` 或 PE/COFF `MZ` + `PE\0\0`，经 `api->memalign(0x1000, size)` 拷贝；非法载荷调用 `api->fastboot_fail` 并返回 `0` |
 | `6` | `EVT_ISSUE_TICKET` | 签发一次性启动票据；读工作槽 `POLICY@0x7F0000`，验证魔数、版本与 IEEE CRC32 后递增 `boot_ticket`（上限 16）并回写，损坏页拒写 |
-| `7` | `EVT_REMOTE_CMD` | 主机扩展遥控命令：`1`=PING、`2`=RESET_AB_RETRY（先验 `misc@0x800` 的 `BCAB` 魔数与旧 CRC32 再写回 `tries=7/7`）、`3`=STATUS、`>=0x100`=带越界保护的 `expdb` 64 B 分页读取（上限 32768 页 = 2 MiB） |
+| `7` | `EVT_REMOTE_CMD` | 主机扩展遥控命令：`1`=PING、`2`=RESET_AB_RETRY（先验 `misc@0x800` 的 `BCAB` 魔数与旧 CRC32 再写回 `tries=7/7`；**无 `BCAB` 的机型不支持，直接跳过**）、`3`=STATUS、`4`=UI_STATE、`>=0x100`=带越界保护的 `expdb` 64 B 分页读取（页号上限由设备 ring 大小决定：Z8/Y7s 2 MiB → 32768 页，xaga 整分区 ring `0x7FFF000` → `0x1FFFC0` 页） |
 
 > [!NOTE]
 > `slot_universal.c` 中的 `EVT_FASTBOOT_BOOT` 处理器是精简示例骨架。完整的零堆占用 `mblock_alloc` + `AvbOps` + 自动 AVB 尾重定向实现见 `core/fbui_pro.py` 与 [**RAM `fastboot boot` 与 UEFI 交棒**](./FASTBOOT-BOOT_zh-CN.md)。
@@ -103,6 +103,15 @@ python scripts/lk32_ctl.py --serial <SN> policy --enable --dbglog on  # 暂存 +
 python scripts/lk32_ctl.py --serial <SN> remote ping                  # `oem stg1 remote 0x1`
 python scripts/lk32_ctl.py --serial <SN> expdb --page 0 --count 16    # expdb 环形区 64 B 分页
 python scripts/lk32_ctl.py --self-test                                # 仅离线校验
+```
+
+ARM64 机型（如 Z8 / xaga）用同一套线协议的 `scripts/slot_ctl.py remote`：
+
+```bash
+python scripts/slot_ctl.py --serial <SN> remote ping      # `oem stg1 remote 0x1`
+python scripts/slot_ctl.py --serial <SN> remote status    # `REMOTE:STATUS_A64`
+python scripts/slot_ctl.py --serial <SN> remote ui        # `UI:AMBIENT_OK` 等
+python scripts/slot_ctl.py --serial <SN> remote expdb:0   # expdb ring 第 0 页 64 B
 ```
 
 设备端会先核验魔数、版本、包头 CRC、正文 CRC 与边界，再写入 profile 声明的工作槽并立即重载；任何畸形包都会 fail-closed 返回 `LKF: bad package`。`lk32_ctl.py` 在拉起 `fastboot` 之前会本地复验 SLTX 包、`POLICY` 的 CRC32、`expdb` 页号边界以及 `[slot_policy]` 红线。

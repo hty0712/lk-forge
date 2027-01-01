@@ -284,6 +284,8 @@ python scripts/slot_ctl.py --serial <SERIAL> \
 ```
 
 python scripts/diag_expdb.py --serial <SERIAL>
+# 没有 Z8 私有拉取工具（或目标机有标准 `fetch:`）时：
+python scripts/diag_expdb.py --serial <SERIAL> --pull-mode fetch --partition expdb
 ```
 
 ---
@@ -304,6 +306,7 @@ python scripts/diag_expdb.py --serial <SERIAL>
 | 刷了带强制 fastboot 门的镜区后，每次重启都落 fastboot | `POLICY` 里 `boot_ticket == 0` 且未置 `FLAG_AUTO_BOOT`(bit1) —— 门是 fail-closed 的 | 用 `python scripts/slot_ctl.py --serial <SN> policy --enable --autoboot on`（永久放行）或 `--ticket 1`（一次性放行） |
 | 安装 Deep Space Aurora 后仍显示 Classic ABL 或原厂 Logo | `POLICY@0x7F0000` 未启用或校验失败（回退原厂），或 `ambient_assets.amba@0x720000` 缺失/损坏（自动回退 Classic） | 重新执行 `slot_ctl.py install-fbui --style ambient`（同步写入 `SLTX` 与主题资源）并执行 `slot_ctl.py policy --enable` |
 | 刷写被拒绝，提示不能在 `fastbootd` 或禁止 `--disable-verification` | 镜区只能在原生 bootloader fastboot 刷写，且严禁关闭校验 | 运行 `fastboot reboot-bootloader` 回到原生 bootloader，并去掉 `--disable-verification` |
+| `diag_expdb.py` 报 `pull tool not found` | 默认拉取脚本是 Z8 私有工具，别的机型上不存在 | 加 `--pull-mode fetch` 改走标准 `fastboot fetch <partition>`（WSL 驱 Windows fastboot 时同时给 `--stage-dir /mnt/c/...`）；xaga 的 `expdb` 环横跨整个 128 MiB 分区，末尾 4 KiB 是 `log_emmc_header` |
 | 在尚未适配的原厂机上运行 `oem stg1` / `diag_expdb.py` / `fastboot boot` 报错 | 这些命令均由 LK-Forge 镜区提供，原厂 LK 并不支持 | 先完成 Step 1–3 离线构建与仿真，将镜区刷入工作槽并冷启动进入 LK-Forge 后再调用 |
 | `port_wizard.py` 提示检测到 ARMv7（32 位）镜像 | 一键镜区扫描与构建链仅面向 ARM64 LK2 | 跨架构 C 槽区开发请转至 [**跨架构 C 槽区开发指南**](./SLOT-C-GUIDE_zh-CN.md) |
 | 用 `slot_ctl.py install-fbui` 安装后当次开机看不到变化 | 槽模块是**开机时**由 loader 从工作槽读入内存的，`oem stg1` 覆盖闪存不会刷新已载入的那一份 | 安装完先 `fastboot reboot-bootloader`（或重启）再验证 |

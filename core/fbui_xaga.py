@@ -46,6 +46,7 @@ API_DISP_UPD = 0x38
 API_UI_STATE = 0x98
 API_MEMALIGN = 0xC0
 API_BIO_OPEN = 0x10
+API_BIO_READ = 0x18
 API_BIO_CLOSE = 0x20
 API_BIO_WRITE = 0x88
 
@@ -76,6 +77,19 @@ MENU_LABEL_OFF = 0x08
 # module parks its RAM-boot state there (`scratch(reg)` in _emit_fbboot),
 # addressed through the arena alignment instead of a stored pointer.
 EVT_FASTBOOT_BOOT = 5
+EVT_REMOTE_CMD = 7
+
+# ---- L1 remote diagnostics (EVT_REMOTE_CMD) --------------------------------
+REMOTE_CMD_PING = 1
+REMOTE_CMD_STATUS = 3
+REMOTE_CMD_UI_STATE = 4
+REMOTE_CMD_EXPDB_BASE = 0x100
+EXPDB_RING_OFF = 0x0                 # measured on device: `log_emmc_header`
+                                     # (sig 0x785690EF) sits at 0x7FFF000, i.e.
+                                     # the ring spans the whole 128 MiB partition
+EXPDB_RING_SIZE = 0x7FFF000
+EXPDB_PAGE_SIZE = 64
+EXPDB_MAX_PAGES = EXPDB_RING_SIZE // EXPDB_PAGE_SIZE
 ARENA_RO_SIZE = 0x200000
 STAGE_SCRATCH_OFF = 0x200000
 # Breadcrumb record on the work slot: {u32 magic, u32 id, u64 value}, one per
@@ -767,6 +781,126 @@ s_fb_alloc: .asciz "LKF: boot stage"
 """
 
 
+def _emit_remote() -> str:
+    """EVT_REMOTE_CMD (7): PING / STATUS / UI_STATE / expdb page (L1 host diag).
+
+    Same wire contract as the cross-arch `slot_c` module so host tooling stays
+    portable:
+      * 1  -> info("REMOTE:PONG_A64")
+      * 3  -> info("REMOTE:STATUS_A64")
+      * 4  -> info("UI:AMBIENT_OK" | "UI:CLASSIC_OK" | "UI:NONE") from ui_state
+      * >= 0x100 -> page index = cmd - 0x100, bounded by EXPDB_MAX_PAGES; read 64
+        bytes of the `expdb` ring, map every byte outside 32..126 to '.', emit
+        the line through info().
+    Anything else declines (return 0).  xaga's `expdb` ring starts at offset 0
+    and ends at the trailing 4 KiB `log_emmc_header` (0x7FFF000 on a 128 MiB
+    partition, measured on device).
+    """
+    return f"""
+xg_remote:
+    cmp w21, #{REMOTE_CMD_PING}
+    b.eq xgr_ping
+    cmp w21, #{REMOTE_CMD_STATUS}
+    b.eq xgr_status
+    cmp w21, #{REMOTE_CMD_UI_STATE}
+    b.eq xgr_uistate
+    cmp w21, #{REMOTE_CMD_EXPDB_BASE}
+    b.hs xgr_expdb
+    b xg_ret0
+
+xgr_ping:
+    adr x0, s_rpong
+    b xgr_info1
+xgr_status:
+    adr x0, s_rstat
+xgr_info1:
+    ldr x9, [x19, #{API_INFO}]
+    cbz x9, xg_ret0
+    blr x9
+    b xg_ret1
+xgr_uistate:
+    ldr w8, [x27, #{UI_DRAWN_OFF}]
+    and w8, w8, #0xf
+    cmp w8, #2
+    b.ne xgr_uicls
+    adr x0, s_rui_amb
+    b xgr_info1
+xgr_uicls:
+    cmp w8, #1
+    b.ne xgr_uinone
+    adr x0, s_rui_cls
+    b xgr_info1
+xgr_uinone:
+    adr x0, s_rui_none
+    b xgr_info1
+
+// one sanitised 64 B page of the expdb ring
+xgr_expdb:
+    stp x29, x30, [sp, #-0x90]!
+    mov x29, sp
+    sub w22, w21, #{REMOTE_CMD_EXPDB_BASE}
+    {_mov32("w9", EXPDB_MAX_PAGES)}
+    cmp w22, w9
+    b.hs xgr_xbad
+    lsl w10, w22, #6                    // page * 64
+    {_mov32("w9", EXPDB_RING_OFF)}
+    add w10, w10, w9
+    ldr x9, [x19, #{API_BIO_OPEN}]
+    cbz x9, xgr_xbad
+    adr x0, s_rexpdb
+    blr x9
+    cbz x0, xgr_xbad
+    mov x20, x0
+    mov x0, x20
+    add x1, sp, #0x50
+    mov w2, w10
+    mov w3, #{EXPDB_PAGE_SIZE}
+    ldr x9, [x19, #{API_BIO_READ}]
+    cbz x9, xgr_xclose
+    blr x9
+    mov x22, x0                         // bytes read
+xgr_xclose:
+    mov x0, x20
+    ldr x9, [x19, #{API_BIO_CLOSE}]
+    cbz x9, xgr_xbad
+    blr x9
+    cmp x22, #0
+    b.le xgr_xbad
+    cmp x22, #{EXPDB_PAGE_SIZE}
+    b.hi xgr_xbad
+    add x13, sp, #0x50
+    mov  x14, sp
+    mov x11, #0
+xgr_san:
+    cmp x11, x22
+    b.hs xgr_san_done
+    ldrb w12, [x13, x11]
+    cmp w12, #0x20
+    b.lo xgr_dot
+    cmp w12, #0x7f
+    b.lo xgr_keep
+xgr_dot:
+    mov w12, #0x2e
+xgr_keep:
+    strb w12, [x14, x11]
+    add x11, x11, #1
+    b xgr_san
+xgr_san_done:
+    strb wzr, [x14, x22]
+    mov x0, x14
+    ldr x9, [x19, #{API_INFO}]
+    cbz x9, xgr_xbad
+    blr x9
+    mov w0, #1
+    ldp x29, x30, [sp], #0x90
+    b xg_epi
+xgr_xbad:
+    mov w0, #0
+    ldp x29, x30, [sp], #0x90
+    b xg_epi
+"""
+
+
 def _emit_draw_ui(work_slot: str) -> str:
     """draw_ui(w0=sel): full graphic repaint + display update."""
     body: list[str] = [
@@ -868,6 +1002,12 @@ def _emit_rodata(work_slot: str) -> str:
     parts.append(f's_brand2: .asciz "slot {work_slot}"\n')
     parts.append(f's_brand:  .asciz "LK-FORGE SLOT UI  slot {work_slot}"\n')
     parts.append(f's_slot_name: .asciz "{work_slot}"\n')
+    parts.append('s_rpong:  .asciz "REMOTE:PONG_A64"\n')
+    parts.append('s_rstat:  .asciz "REMOTE:STATUS_A64"\n')
+    parts.append('s_rui_amb: .asciz "UI:AMBIENT_OK"\n')
+    parts.append('s_rui_cls: .asciz "UI:CLASSIC_OK"\n')
+    parts.append('s_rui_none: .asciz "UI:NONE"\n')
+    parts.append('s_rexpdb: .asciz "expdb"\n')
     parts.append("\n    .balign 16\n")
     parts.append(_db_blob("font_tbl", FONT_8X16))
     parts.append("\n")
@@ -927,6 +1067,8 @@ entry:
     b.eq xg_tick
     cmp w20, #%d
     b.eq xg_fbboot
+    cmp w20, #%d
+    b.eq xg_remote
     b xg_ret0
 
 xg_logo:
@@ -970,12 +1112,14 @@ xg_epi:
                 2,  # lsl #2 == 4 bytes per pixel
                 API_UI_STATE,
                 EVT_FASTBOOT_BOOT,      # dispatch: cmp w20, #EVT_FASTBOOT_BOOT
+                EVT_REMOTE_CMD,         # dispatch: cmp w20, #EVT_REMOTE_CMD
                 UI_SEL_OFF, UI_DRAWN_OFF,
                 UI_DRAWN_OFF, UI_SEL_OFF, UI_SEL_OFF,
             ),
             _emit_helpers(),
             _emit_early_badge(),
             _emit_fbboot(stage_min, stage_max, work_slot),
+            _emit_remote(),
             _emit_draw_ui(work_slot),
             _emit_rodata(work_slot),
         )

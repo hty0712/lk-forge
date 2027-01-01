@@ -14,6 +14,7 @@ Runs three self-contained suites against a local xaga base image (never a device
   I. fastboot gate -- L0 forced-fastboot gate hooked at mt_boot_init's
                       get_boot_mode() call: mode passthrough, crash catch,
                       POLICY ticket / AUTO_BOOT channels, fail-closed paths.
+  J. remote cmd    -- `oem stg1 remote 0x<hex>`: strict parse + EVT_REMOTE_CMD.
 
 Usage:
     python verify/emu_xaga.py --img /path/to/lk-fix12-verified.img
@@ -470,7 +471,9 @@ def suite_stg1(payload: bytes) -> list[str]:
         if regs[4][3:] != (1, 1):
             failures.append(f"stg1: boot must be (1, 1), got {regs[4][3:]}")
         entry_off = regs[1][2] - ALIAS
-    if pubs != [("pub", "max-fetch-size", "0xfff")]:
+    want_pubs = [("pub", "max-fetch-size", "0xfff"),
+                 ("pub", "partition-size:expdb", f"{MX.EXPDB_PART_SIZE:x}")]
+    if pubs != want_pubs:
         failures.append(f"stg1: published vars -> {pubs}")
     if entry_off is None:
         entry_off = MX.BIN_STG1 + 0x3C             # stg1_entry offset fallback
@@ -1208,6 +1211,146 @@ def suite_fbgate(payload: bytes) -> list[str]:
     return failures
 
 
+# -------------------------------------------------- suite J: `oem stg1 remote`
+def suite_remote(payload: bytes) -> list[str]:
+    """`oem stg1 remote 0x<hex>`: strict parse + EVT_REMOTE_CMD(7) dispatch."""
+    failures: list[str] = []
+    log: list[tuple] = []
+    slot_entry = ARENA + 0x10
+    st = {"slot_ret": 1, "loaded": 1}
+
+    uc = _new_uc(payload)
+    uc.mem_map(ARENA, 0x2000)
+
+    def hook(u, address, size, _ud):
+        if address == slot_entry:
+            log.append(("slot", u.reg_read(UC_ARM64_REG_X3) & 0xFFFFFFFF,
+                        u.reg_read(UC_ARM64_REG_X4) & 0xFFFFFFFF,
+                        u.reg_read(UC_ARM64_REG_X2) - ALIAS))
+            u.reg_write(UC_ARM64_REG_X0, st["slot_ret"])
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_OKAY:
+            log.append(("okay", _cstr(u, u.reg_read(UC_ARM64_REG_X0)).decode()))
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_FASTBOOT_FAIL:
+            log.append(("fail", _cstr(u, u.reg_read(UC_ARM64_REG_X0)).decode()))
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_INFO:
+            log.append(("info", _cstr(u, u.reg_read(UC_ARM64_REG_X0)).decode()))
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_MEMALIGN:
+            log.append(("memalign",))
+            u.reg_write(UC_ARM64_REG_X0, 0)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_FASTBOOT_REG:
+            name = _cstr(u, u.reg_read(UC_ARM64_REG_X0)).decode()
+            if name == "oem stg1":
+                st["entry"] = u.reg_read(UC_ARM64_REG_X1) - ALIAS
+            u.reg_write(UC_ARM64_REG_X0, 0)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_FASTBOOT_PUBLISH:
+            u.reg_write(UC_ARM64_REG_X0, 0)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
+    uc.hook_add(UC_HOOK_CODE, hook)
+
+    # derive the handler entry from the registration trampoline (never hardcode)
+    uc.mem_write(SCRATCH, b"download:\x00")
+    uc.reg_write(UC_ARM64_REG_X0, SCRATCH)
+    uc.reg_write(UC_ARM64_REG_X1, 0x1111)
+    uc.reg_write(UC_ARM64_REG_X2, 1)
+    uc.reg_write(UC_ARM64_REG_X3, 0)
+    uc.reg_write(UC_ARM64_REG_SP, STACK - 0x100)
+    uc.reg_write(UC_ARM64_REG_LR, STACK - 0x1000)
+    uc.emu_start(ALIAS + MX.BIN_STG1, STACK - 0x1000, count=2000)
+    log.clear()
+    if "entry" not in st:
+        failures.append("remote: could not derive the `oem stg1` handler")
+        print(f"[FAIL] suite J: oem stg1 remote (setup)")
+        return failures
+
+    def set_ui(loaded: int, magic: bool = True):
+        ui = bytearray(0x48)
+        struct.pack_into("<I", ui, 0x00, loaded)
+        struct.pack_into("<Q", ui, 0x20, ARENA)
+        struct.pack_into("<Q", ui, 0x28, slot_entry)
+        struct.pack_into("<I", ui, 0x30, 0x40)
+        if magic:
+            struct.pack_into("<Q", ui, MX.UI_MAGIC_OFF, MX.UI_STATE_MAGIC)
+        uc.mem_write(MX.VA_UI_STATE, bytes(ui))
+
+    argbuf = SCRATCH + 0x2000
+
+    def call_stg1(arg: bytes) -> None:
+        uc.mem_write(argbuf, arg + b"\x00")
+        uc.reg_write(UC_ARM64_REG_X0, argbuf)     # arg string
+        uc.reg_write(UC_ARM64_REG_X1, 0)          # no staged payload
+        uc.reg_write(UC_ARM64_REG_X2, 0)
+        uc.reg_write(UC_ARM64_REG_SP, STACK - 0x100)
+        uc.reg_write(UC_ARM64_REG_LR, STACK - 0x1000)
+        uc.emu_start(ALIAS + st["entry"], STACK - 0x1000, count=4000)
+
+    # 1. PING -> EVT 7 with the parsed value, slot non-zero -> okay
+    log.clear(); set_ui(1); st["slot_ret"] = 1
+    call_stg1(b" remote 0x1")
+    if log != [("slot", 7, 1, MX.BIN_API_TBL), ("okay", "LKF: rcmd ok")]:
+        failures.append(f"remote: ping -> {log}")
+
+    # 2. STATUS and an expdb page keep the full u32 (incl. high bits / 0xffffffff)
+    for val, txt in ((3, b" remote 0x3"), (0x100, b" remote 0x100"),
+                     (0xFFFF, b" remote 0xFFFF"), (0x7FFFFFFF, b"remote 0X7fffffff"),
+                     (0xFFFFFFFF, b" remote 0xffffffff   ")):
+        log.clear(); st["slot_ret"] = 1
+        call_stg1(txt)
+        if log != [("slot", 7, val, MX.BIN_API_TBL), ("okay", "LKF: rcmd ok")]:
+            failures.append(f"remote: {txt!r} -> {log}")
+
+    # 3. the slot declining (or no slot loaded) is fail-closed with its own text
+    log.clear(); st["slot_ret"] = 0
+    call_stg1(b" remote 0x2")
+    if log != [("slot", 7, 2, MX.BIN_API_TBL), ("fail", "LKF: rcmd declined")]:
+        failures.append(f"remote: declined -> {log}")
+    log.clear(); set_ui(2); st["slot_ret"] = 1
+    call_stg1(b" remote 0x1")
+    if log != [("fail", "LKF: rcmd declined")]:
+        failures.append(f"remote: slot not loaded -> {log}")
+    log.clear(); set_ui(1, magic=False)
+    call_stg1(b" remote 0x1")
+    if log != [("fail", "LKF: rcmd declined")]:
+        failures.append(f"remote: stale UI_STATE -> {log}")
+    set_ui(1)
+
+    # 4. strict parse: every one of these must fail without dispatching
+    bad = [
+        b" remote",                     # no value at all
+        b" remote ",                    # trailing space only
+        b" remote 1",                   # missing 0x prefix
+        b" remote 0x",                  # no digits
+        b" remote 0x123456789",         # 9 digits would overflow u32
+        b" remote 0x1z",                # non-hex tail
+        b" remote 0x1 2",               # junk after a space
+        b" remotex0x1",                 # no separating space
+        b" rem 0x1",                    # truncated keyword
+        b" remote 0x1\t",              # tab is not a trailing space
+    ]
+    for arg in bad:
+        log.clear(); st["slot_ret"] = 1
+        call_stg1(arg)
+        if log != [("fail", "LKF: stg1 remote 0x<hex>")]:
+            failures.append(f"remote: bad arg {arg!r} -> {log}")
+
+    # 5. the payload path is untouched: bare `r` still parses as stage-and-run
+    log.clear()
+    call_stg1(b" r")
+    if any(entry[0] == "slot" for entry in log) or \
+            log != [("fail", "LKF: stg1 bad payload")]:
+        failures.append(f"remote: bare r must stay the payload path -> {log}")
+
+    print(f"[{'PASS' if not failures else 'FAIL'}] suite J: oem stg1 remote "
+          f"(19 cases)")
+    return failures
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="xaga mirror offline emulation checks")
     ap.add_argument("--img", default=os.environ.get("LK_FORGE_XAGA_IMG", ""),
@@ -1221,14 +1364,14 @@ def main(argv: list[str] | None = None) -> int:
                 + suite_events(payload) + suite_stg1(payload)
                 + suite_menu(payload) + suite_banner(payload)
                 + suite_fetch(payload) + suite_fbboot(payload)
-                + suite_fbgate(payload))
+                + suite_fbgate(payload) + suite_remote(payload))
     if failures:
         for f in failures:
             print("  FAIL:", f)
         print(f"RESULT: FAIL ({len(failures)} issue(s))")
         return 1
     print("RESULT: PASS (xaga mirror: guard 10 + loader 4 + events 7 + stg1 8 "
-          "+ menu 7 + banner 3 + fetch 17 + boot 4 + gate 27)")
+          "+ menu 7 + banner 3 + fetch 17 + boot 4 + gate 27 + remote 19)")
     return 0
 
 

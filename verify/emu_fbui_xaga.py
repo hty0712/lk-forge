@@ -41,7 +41,14 @@ from unicorn.arm64_const import (  # noqa: E402
 from core.fbui_xaga import (  # noqa: E402
     API_BIO_CLOSE,
     API_BIO_OPEN,
+    API_BIO_READ,
     API_BIO_WRITE,
+    API_INFO,
+    EVT_REMOTE_CMD,
+    EXPDB_MAX_PAGES,
+    EXPDB_PAGE_SIZE,
+    EXPDB_RING_OFF,
+    EXPDB_RING_SIZE,
     API_DISP_UPD,
     API_GD_PTR,
     API_MEMALIGN,
@@ -112,6 +119,13 @@ assert _XAGA_SYMS["fb_boot_stage_min"].get("addr") == BOOT_PART_SIZE, (
 assert _XAGA_SYMS["fb_boot_stage_max"].get("addr") == FB_STAGE_MAX, (
     f"profile fb_boot_stage_max != {FB_STAGE_MAX:#x}"
 )
+assert _XAGA_SYMS["expdb_part_size"].get("addr") == MX.EXPDB_PART_SIZE, (
+    f"profile expdb_part_size != {MX.EXPDB_PART_SIZE:#x}"
+)
+# the expdb ring must fit inside the published partition size (4 KiB header)
+assert EXPDB_RING_OFF + EXPDB_RING_SIZE <= MX.EXPDB_PART_SIZE, (
+    f"expdb ring {EXPDB_RING_OFF + EXPDB_RING_SIZE:#x} exceeds partition"
+)
 
 LABELS = (
     b"[Recovery    Mode]",
@@ -135,6 +149,9 @@ MEMALIGN_STUB = API_BASE + 0x2100    # memalign(boundary, size) stand-in
 BIO_OPEN_STUB = API_BASE + 0x2200    # bio_open_by_label(name) stand-in
 BIO_WRITE_STUB = API_BASE + 0x2300   # bio_write(dev, buf, off, len) stand-in
 BIO_CLOSE_STUB = API_BASE + 0x2400   # bio_close(dev) stand-in
+BIO_READ_STUB = API_BASE + 0x2500    # bio_read(dev, buf, off, len) stand-in
+INFO_STUB = API_BASE + 0x2600        # fastboot_info(cstr) stand-in
+EXPDB_PAGE0 = 0x70000000             # fake expdb ring page source
 STAGE_BASE = 0x50000000              # fake heap for the staged boot image
 STAGE_MAP = 0x40000
 AVB_PAGE = AVB_PRELOAD_VA & ~0xFFF   # AvbOps `.data` page
@@ -164,6 +181,10 @@ class Emu:
         self.memalign_calls: list[tuple[int, int]] = []
         self.marks: list[tuple[int, int, int]] = []      # (offset, id, value)
         self.bio_opens: list[bytes] = []
+        self.infos: list[str] = []                       # fastboot_info lines
+        self.bio_reads: list[tuple[int, int, int]] = []  # (off, len, returned)
+        self.expdb_page: bytes = b""                     # served page content
+        self.expdb_read_ret: int | None = None           # None = len(page)
         self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         uc = self.uc
         uc.mem_map(MODULE_BASE, 0x10000)
@@ -192,12 +213,16 @@ class Emu:
         uc.mem_write(API_BASE + API_BIO_OPEN, struct.pack("<Q", BIO_OPEN_STUB))
         uc.mem_write(API_BASE + API_BIO_WRITE, struct.pack("<Q", BIO_WRITE_STUB))
         uc.mem_write(API_BASE + API_BIO_CLOSE, struct.pack("<Q", BIO_CLOSE_STUB))
+        uc.mem_write(API_BASE + API_BIO_READ, struct.pack("<Q", BIO_READ_STUB))
+        uc.mem_write(API_BASE + API_INFO, struct.pack("<Q", INFO_STUB))
+        uc.mem_map(EXPDB_PAGE0 & ~0xFFF, 0x2000)
         # AvbOps.get_preloaded_partition starts NULL, exactly like stock
         uc.mem_write(AVB_PRELOAD_VA, struct.pack("<Q", 0))
         # disp_update stub: infinite loop (we stop on the hook)
         uc.mem_write(DISP_STUB, struct.pack("<I", 0x14000000))
         # memalign / bio stubs: infinite loop, served by the code hooks below
-        for stub in (MEMALIGN_STUB, BIO_OPEN_STUB, BIO_WRITE_STUB, BIO_CLOSE_STUB):
+        for stub in (MEMALIGN_STUB, BIO_OPEN_STUB, BIO_WRITE_STUB, BIO_CLOSE_STUB,
+                     BIO_READ_STUB, INFO_STUB):
             uc.mem_write(stub, struct.pack("<I", 0x14000000))
 
         def on_code(u, address, size, _ud):
@@ -240,6 +265,30 @@ class Emu:
             u.reg_write(UC_ARM64_REG_X0, 0)
             u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
 
+        def on_bio_read(u, address, size, _ud):
+            buf = u.reg_read(UC_ARM64_REG_X1)
+            off = u.reg_read(UC_ARM64_REG_X2)
+            nbytes = u.reg_read(UC_ARM64_REG_X3)
+            page = self.expdb_page
+            n = min(nbytes, len(page))
+            if n:
+                u.mem_write(buf, page[:n])
+            ret = n if self.expdb_read_ret is None else self.expdb_read_ret
+            self.bio_reads.append((off, nbytes, ret))
+            u.reg_write(UC_ARM64_REG_X0, ret)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
+        def on_info(u, address, size, _ud):
+            p = u.reg_read(UC_ARM64_REG_X0)
+            raw = bytearray()
+            while True:
+                b = bytes(u.mem_read(p + len(raw), 1))
+                if b == b"\x00":
+                    break
+                raw += b
+            self.infos.append(bytes(raw).decode("latin-1"))
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
         uc.hook_add(UC_HOOK_CODE, on_code, begin=DISP_STUB, end=DISP_STUB + 3)
         uc.hook_add(
             UC_HOOK_CODE, on_memalign, begin=MEMALIGN_STUB, end=MEMALIGN_STUB + 3
@@ -247,6 +296,8 @@ class Emu:
         uc.hook_add(UC_HOOK_CODE, on_bio_open, begin=BIO_OPEN_STUB, end=BIO_OPEN_STUB + 3)
         uc.hook_add(UC_HOOK_CODE, on_bio_write, begin=BIO_WRITE_STUB, end=BIO_WRITE_STUB + 3)
         uc.hook_add(UC_HOOK_CODE, on_bio_close, begin=BIO_CLOSE_STUB, end=BIO_CLOSE_STUB + 3)
+        uc.hook_add(UC_HOOK_CODE, on_bio_read, begin=BIO_READ_STUB, end=BIO_READ_STUB + 3)
+        uc.hook_add(UC_HOOK_CODE, on_info, begin=INFO_STUB, end=INFO_STUB + 3)
 
         # ui_state initial: stale DRAM, no sel/drawn
         self.set_ui(sel=0xA5, drawn=0xFF)
@@ -664,6 +715,80 @@ def main() -> int:
     if (ret, out_ptr, out_num) != (0, STAGE_BASE, 0x5000):
         failures.append(f"large-image preload -> {(ret, out_ptr, out_num)}")
 
+    # 14. EVT_REMOTE_CMD (7): PING / STATUS / UI_STATE / expdb page
+    emu.infos.clear(); emu.bio_reads.clear(); emu.bio_opens.clear()
+    if emu.call(EVT_REMOTE_CMD, 1) != 1 or emu.infos != ["REMOTE:PONG_A64"]:
+        failures.append(f"remote ping -> {emu.infos}")
+    if emu.bio_opens:
+        failures.append("remote ping must not open any block device")
+    emu.infos.clear()
+    if emu.call(EVT_REMOTE_CMD, 3) != 1 or emu.infos != ["REMOTE:STATUS_A64"]:
+        failures.append(f"remote status -> {emu.infos}")
+
+    # UI_STATE mirrors the drawn low nibble (2=Ambient, 1=Classic, else NONE)
+    for drawn, want in ((2, "UI:AMBIENT_OK"), (1, "UI:CLASSIC_OK"),
+                        (0, "UI:NONE"), (0xF3, "UI:NONE")):
+        emu.infos.clear()
+        emu.set_ui(sel=0, drawn=drawn)
+        if emu.call(EVT_REMOTE_CMD, 4) != 1 or emu.infos != [want]:
+            failures.append(f"remote ui drawn={drawn:#x} -> {emu.infos}")
+    emu.set_ui(sel=0, drawn=1)
+
+    # unknown sub-commands decline (never answer okay)
+    for cmd in (0, 2, 5, 0x2000, 0xFFFFFFFF):
+        emu.infos.clear()
+        if emu.call(EVT_REMOTE_CMD, cmd) != 0 or emu.infos:
+            failures.append(f"remote cmd {cmd:#x} must decline -> {emu.infos}")
+
+    # expdb page: 64 B from ring offset EXPDB_RING_OFF + page*64, sanitised
+    emu.expdb_page = bytes(range(0x20, 0x60))          # all printable
+    emu.bio_reads.clear(); emu.infos.clear(); emu.bio_opens.clear()
+    if emu.call(EVT_REMOTE_CMD, 0x100) != 1:
+        failures.append("remote expdb page 0 must claim")
+    if emu.bio_reads != [(EXPDB_RING_OFF, 64, 64)]:
+        failures.append(f"remote expdb page 0 read {emu.bio_reads}")
+    if emu.infos != [bytes(range(0x20, 0x60)).decode("latin-1")]:
+        failures.append(f"remote expdb page 0 text {emu.infos}")
+    if emu.bio_opens != [b"expdb"]:
+        failures.append(f"remote expdb must open `expdb`, got {emu.bio_opens}")
+
+    # page index is honoured, and non-printables become '.'
+    emu.expdb_page = bytes([0x00, 0x41, 0x0a, 0x7e, 0x7f, 0x80, 0x1f, 0x42]) + b"." * 56
+    emu.bio_reads.clear(); emu.infos.clear()
+    if emu.call(EVT_REMOTE_CMD, 0x100 + 7) != 1:
+        failures.append("remote expdb page 7 must claim")
+    if emu.bio_reads != [(EXPDB_RING_OFF + 7 * 64, 64, 64)]:
+        failures.append(f"remote expdb page 7 offset {emu.bio_reads}")
+    if emu.infos != [".A.~...B" + "." * 56]:
+        failures.append(f"remote expdb sanitise -> {emu.infos}")
+
+    # bounds: the last page is accepted, one past it declines without any I/O
+    emu.expdb_page = b"L" * 64
+    emu.bio_reads.clear(); emu.infos.clear()
+    last = EXPDB_MAX_PAGES - 1
+    if emu.call(EVT_REMOTE_CMD, 0x100 + last) != 1:
+        failures.append("remote expdb last page must claim")
+    if emu.bio_reads != [(EXPDB_RING_OFF + last * 64, 64, 64)]:
+        failures.append(f"remote expdb last page offset {emu.bio_reads}")
+    emu.bio_reads.clear(); emu.infos.clear()
+    if emu.call(EVT_REMOTE_CMD, 0x100 + EXPDB_MAX_PAGES) != 0 or emu.bio_reads:
+        failures.append("remote expdb past-the-end page must decline with no I/O")
+
+    # short read / read error / bio_open failure all decline
+    emu.expdb_page = b"S" * 16
+    emu.bio_reads.clear(); emu.infos.clear()
+    if emu.call(EVT_REMOTE_CMD, 0x100) != 1 or emu.infos != ["S" * 16]:
+        failures.append(f"remote expdb short read -> {emu.infos}")
+    emu.expdb_read_ret = -1
+    emu.infos.clear()
+    if emu.call(EVT_REMOTE_CMD, 0x100) != 0 or emu.infos:
+        failures.append("remote expdb read error must decline")
+    emu.expdb_read_ret = None
+    emu.expdb_page = b""
+    emu.infos.clear()
+    if emu.call(EVT_REMOTE_CMD, 0x100) != 0 or emu.infos:
+        failures.append("remote expdb zero-byte read must decline")
+
     if failures:
         for f in failures:
             print(f"[FAIL] {f}")
@@ -677,7 +802,11 @@ def main() -> int:
         "[PASS] fbui_xaga RAM fastboot boot: EVT5 staging, zero-padded AVB "
         "buffer, AvbOps->get_preloaded_partition"
     )
-    print("RESULT: PASS (fbui_xaga 2 suites)")
+    print(
+        "[PASS] fbui_xaga remote diag: EVT7 PING/STATUS/UI_STATE, bounded "
+        "expdb paging with ASCII sanitise"
+    )
+    print("RESULT: PASS (fbui_xaga 3 suites)")
     return 0
 
 

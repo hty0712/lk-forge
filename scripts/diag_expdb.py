@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import argparse
 import io
+import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -36,7 +38,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.paths import env_with_fastboot, resolve_fastboot, work_root
+from core.paths import (
+    env_with_fastboot,
+    host_path_for_exe,
+    resolve_fastboot,
+    stage_dir_for,
+    work_root,
+)
 from core.profile_loader import load_profile
 from core.slotfmt import EXPDB_DEFAULT_RING_OFF, layout_from_profile
 
@@ -119,6 +127,75 @@ def pull_expdb(
             f"expdb pull exited 0 but wrote no data to {out_path}; "
             f"check fastboot ({fb}) connectivity and fetch tool output:\n{p.stdout}\n{p.stderr}"
         )
+
+
+def pull_expdb_fetch(
+    out_path: Path,
+    serial: str | None = None,
+    fastboot: str | Path | None = None,
+    partition: str = "expdb",
+    stage_dir: str | Path | None = None,
+    timeout: int = 300,
+) -> None:
+    """Pull the whole `expdb` partition through the *standard* `fastboot fetch`.
+
+    This is the portable path: it needs no private host tool, only LK's own
+    `fetch:` handler (LK-Forge mirror) or a stock `fetch` implementation.  The
+    transfer is a plain partition dump, so the caller analyses it as-is; there
+    is no window/offset to choose (xaga's `expdb` ring spans the whole 128 MiB
+    partition and ends at the trailing 4 KiB `log_emmc_header`).
+
+    `fastboot fetch <part> <file>` makes the *fastboot binary itself* open the
+    output file, so with a Windows fastboot.exe on WSL the file has to live on a
+    drvfs path and be passed as a Windows path (same rule as `fastboot stage`).
+    """
+    fb, fb_err = resolve_fastboot(fastboot)
+    if fb is None:
+        raise FileNotFoundError(fb_err)
+    if not partition or any(c.isspace() for c in partition):
+        raise ValueError(f"bad partition name {partition!r}")
+
+    sdir, sdir_err = stage_dir_for(fb, stage_dir)
+    if sdir is None:
+        raise RuntimeError("[fetch dir] " + sdir_err)
+    tmp = Path(sdir) / f"diag_expdb_{os.getpid()}.img"
+    cmd = [str(fb)]
+    if serial:
+        cmd.extend(["-s", serial])
+    cmd.extend(["fetch", partition, host_path_for_exe(tmp)])
+    try:
+        p = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"fastboot fetch timed out after {timeout}s") from exc
+    finally:
+        pass
+    if p.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"fastboot fetch {partition} failed (rc={p.returncode}):\n"
+            f"{p.stdout}\n{p.stderr}"
+        )
+    if not tmp.is_file() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"fastboot fetch {partition} exited 0 but wrote no data:\n"
+            f"{p.stdout}\n{p.stderr}"
+        )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists():
+        out_path.unlink()
+    try:
+        tmp.replace(out_path)
+    except OSError:
+        # drvfs (/mnt/c) -> POSIX (/tmp) is a cross-device rename: copy instead
+        shutil.move(str(tmp), str(out_path))
 
 
 def parse_ring_header(raw: bytes) -> dict | None:
@@ -419,6 +496,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Override private fetch pull script path (default: fetchfast_pull_private.py)",
     )
     ap.add_argument(
+        "--pull-mode",
+        choices=("auto", "private", "fetch"),
+        default="auto",
+        help="How to pull expdb: `private` = the Z8 private fetch tool, `fetch` = "
+             "standard `fastboot fetch <partition>` (portable, works on any device "
+             "whose LK has `fetch:`), `auto` (default) = private when the tool is "
+             "present, otherwise standard fetch",
+    )
+    ap.add_argument(
+        "--partition",
+        default="expdb",
+        help="Partition name for --pull-mode fetch (default: expdb)",
+    )
+    ap.add_argument(
+        "--stage-dir",
+        default=None,
+        help="Directory the fetched dump is written to (must be visible to the "
+             "fastboot binary: with a Windows fastboot.exe on WSL pass /mnt/<drive>/...)",
+    )
+    ap.add_argument(
         "--profile",
         default=None,
         help="Device TOML profile to read [layout].expdb_ring_off from (default: 0x7E00000)",
@@ -442,7 +539,26 @@ def main(argv: list[str] | None = None) -> int:
             ring_override = int(a.expdb_ring_off, 0) if a.expdb_ring_off is not None else None
             prof_path = Path(a.profile) if a.profile else None
             ring_off = resolve_expdb_ring_off(profile_path=prof_path, override=ring_override)
-            pull_expdb(tmp, serial=a.serial, tool=tool_path, fastboot=a.fastboot, ring_off=ring_off)
+            private_tool = tool_path if tool_path is not None else default_pull_tool()
+            use_fetch = a.pull_mode == "fetch" or (
+                a.pull_mode == "auto" and not private_tool.is_file()
+            )
+            if use_fetch:
+                pull_expdb_fetch(
+                    tmp,
+                    serial=a.serial,
+                    fastboot=a.fastboot,
+                    partition=a.partition,
+                    stage_dir=a.stage_dir,
+                )
+            else:
+                pull_expdb(
+                    tmp,
+                    serial=a.serial,
+                    tool=tool_path,
+                    fastboot=a.fastboot,
+                    ring_off=ring_off,
+                )
             raw = tmp.read_bytes()
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

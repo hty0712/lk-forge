@@ -57,7 +57,7 @@ The mirror calls `slot_entry(...)` at each boot milestone with an `EVT_*` event 
 | `4` | `EVT_BOOT_BANNER` | Pre-Linux handoff; emits boot banner when `POLICY_FLAG_MODE_BANNER` or `POLICY_FLAG_BOOT_BANNER` is enabled |
 | `5` | `EVT_FASTBOOT_BOOT` | `fastboot boot` payload; reference handler validates full 8-byte `ANDROID!` or PE/COFF `MZ` + `PE\0\0` and copies into a 4 KiB-aligned buffer via `api->memalign`; invalid payloads call `api->fastboot_fail` and return `0` |
 | `6` | `EVT_ISSUE_TICKET` | Issues a one-shot boot ticket; reads work-slot `POLICY@0x7F0000`, checks magic/version/IEEE CRC32, increments `boot_ticket` (capped at 16), and writes back; refuses corrupt pages |
-| `7` | `EVT_REMOTE_CMD` | Host remote control: `1`=PING, `2`=RESET_AB_RETRY (verifies `misc@0x800` `BCAB` magic + existing CRC32 before writing `tries=7/7`), `3`=STATUS, `>=0x100`=bounds-checked 64 B `expdb` ring page read (max 32768 pages = 2 MiB) |
+| `7` | `EVT_REMOTE_CMD` | Host remote control: `1`=PING, `2`=RESET_AB_RETRY (verifies `misc@0x800` `BCAB` magic + existing CRC32 before writing `tries=7/7`; **skip on devices without `BCAB`**), `3`=STATUS, `4`=UI_STATE, `>=0x100`=bounds-checked 64 B `expdb` ring page read (the page bound comes from the device ring: Z8/Y7s 2 MiB -> 32768 pages, xaga whole-partition ring `0x7FFF000` -> `0x1FFFC0` pages) |
 
 > [!NOTE]
 > The `EVT_FASTBOOT_BOOT` handler in `slot_universal.c` is a minimal reference skeleton. For the full out-of-PMM `mblock_alloc` + `AvbOps` + auto-AVB footer implementation, see `core/fbui_pro.py` and [**RAM `fastboot boot` & UEFI Handoff**](./FASTBOOT-BOOT.md).
@@ -103,6 +103,15 @@ python scripts/lk32_ctl.py --serial <SN> policy --enable --dbglog on  # stage + 
 python scripts/lk32_ctl.py --serial <SN> remote ping                  # `oem stg1 remote 0x1`
 python scripts/lk32_ctl.py --serial <SN> expdb --page 0 --count 16    # 64 B expdb ring pages
 python scripts/lk32_ctl.py --self-test                                # offline validation only
+```
+
+ARM64 devices (Z8 / xaga) use the same wire protocol through `scripts/slot_ctl.py remote`:
+
+```bash
+python scripts/slot_ctl.py --serial <SN> remote ping      # `oem stg1 remote 0x1`
+python scripts/slot_ctl.py --serial <SN> remote status    # `REMOTE:STATUS_A64`
+python scripts/slot_ctl.py --serial <SN> remote ui        # `UI:AMBIENT_OK` etc.
+python scripts/slot_ctl.py --serial <SN> remote expdb:0   # expdb ring page 0, 64 B
 ```
 
 The device validates magic/version/header CRC/body CRC/bounds before writing to the declared work slot and reloads immediately; malformed packages fail closed with `LKF: bad package`. `lk32_ctl.py` re-validates the package, the `POLICY` CRC32, `expdb` page bounds, and `[slot_policy]` redlines before spawning `fastboot`.
