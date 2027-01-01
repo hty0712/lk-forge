@@ -129,6 +129,8 @@ fastboot boot /path/to/app.efi
 - **Offline Unicorn tests** (run on your PC with no device attached):
   - `python verify/emu_fbboot.py`: verifies `"boot"` registration, fail-closed checks, and `dputc_cb` preservation.
   - `python verify/emu_fbboot_avb.py`: runs 8 test cases (single 32 B shim heap allocation, `mblock_alloc` + `vmm_alloc_physical` staging, `AvbOps->get_preloaded_partition` hit/miss controls, UAF guard, OOM fail-closed, bare-image `AVB0`/`AVBf` synthesis with `stage_size` bound, existing `AVBf` preservation, and oversized bare-image guard).
-- **Hardware verification**: Verified end-to-end on the reference iQOO Z8 for both AVB-signed stock boot images and unsigned bare `boot.img` images, with zero flash writes to `boot_a`.
+- **Hardware verification**:
+  - Reference **iQOO Z8**: verified end-to-end for both AVB-signed stock boot images and unsigned bare `boot.img` images, with zero flash writes to `boot_a`.
+  - **Xiaomi xaga** (variant in 2.5): `fastboot boot` of a 64 MiB `boot.img` whose kernel cmdline was patched boots Android, the marker shows up in `/proc/cmdline` (i.e. the kernel really came from RAM), and the `boot_a`/`boot_b` SHA-256 values are unchanged -- zero flash writes.
 
 For slot policy rules and device setup, see [**Getting Started & Device Porting**](./PORTING.md).

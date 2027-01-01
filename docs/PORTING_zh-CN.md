@@ -45,7 +45,7 @@ LK_FORGE_FASTBOOT=/path/to/platform-tools/fastboot
 python verify/run_all.py
 ```
 
-该套件会执行 13 项强制离线检查（骨架、配置校验、差异闸门与 Unicorn ARM64 仿真）；若 `.env.local` 中配置了参考机原厂镜像，还会额外跑完第 14 项端到端生命周期仿真。
+该套件会执行 16 项强制离线检查（骨架、配置校验、差异闸门与 Unicorn 仿真等）；若 `.env.local`（或环境变量）中配置了原厂镜像，还会额外跑 `EMU_V24`（Z8 端到端生命周期）与 `EMU_XAGA`（xaga 镜区钩子 + 槽模块）。
 
 ---
 
@@ -177,8 +177,9 @@ python scripts/scan_holes.py --stock /path/to/stock-lk.img \
 ```
 
 - **绝不盲目设置 `exec_verified = true`**：静态扫描只能找到全零字节，无法保证 MMU 页表对该区域赋予了 `RO+X` 可执行权限。必须核对页表映射或具备真机执行证据后，再改为 `exec_verified = true` 并写明 `provenance`。
-- **遵守加载器体积上限**：常驻加载器必须严格留在已验证的镜区空洞内（参考机上限 880 字节，超出即被构建器拒绝）；通过 `oem stg1` 发送的主机临时载荷运行在 RAM 下载缓冲中，不可塞入镜区空洞。
+- **遵守加载器体积上限**：常驻加载器必须严格留在已验证的镜区空洞内（上限由该机 profile 空洞大小决定，例如 iQOO Z8 为 880 字节，超出即被构建器拒绝）；通过 `oem stg1` 发送的主机临时载荷运行在 RAM 下载缓冲中，不可塞入镜区空洞。
 - **可选设备端写保护（`write_guard` 与 `CAP_WRITE_GUARD`）**：`device.toml` 中的 `[features].write_guard` 默认开启（`true`），在设备端按 `POLICY` 拦截对兜底槽与 `preloader` 的误刷，并置位 `L1ApiTable` 的 `CAP_WRITE_GUARD` 标志。若新机暂不启用该功能，可设为 `write_guard = false`（或在构建时传 `--no-write-guard`），开机菜单会自动隐藏 `FALLBACK_RO` / `PRELOADER_RO` 开关，避免出现无效选项。
+- **槽区 UI 后端（`[slot_ui].backend`）**：`core/slot_ui.py` 登记了哪些槽模块放得进这个机型，`build-verify` 的产物与 `slot_ctl.py install-fbui` 走同一张表。默认 `fbui_pro`（Ambient + AMBA 资产 + Classic ABL，**要求** profile 填齐 `fbui_pro` 符号）；机型自带渲染器时写 `backend = "fbui_xaga"`（只用 L1 API 表，不要求 `fbui_pro` 符号，产物 `fbui_xaga.sltx`，安装用 `install-fbui --style xaga`）。写错后端名会直接拒绝构建，不会静默回落到别的机型模块。
 
 ---
 
@@ -259,9 +260,12 @@ python scripts/slot_ctl.py --serial <SERIAL> \
   policy --enable --dbglog on --banner on
 ```
 
+> `--style` 要与 profile 的 `[slot_ui].backend` 对齐（见 [三层 Profile 说明](../profiles/README.md)）：`fbui_pro` 用 `--style ambient` 或 `--style pro`，`fbui_xaga` 用 `--style xaga`。安装完成后要重启一次才生效（槽模块在开机时由 loader 读入内存）。
+
 6. **遇到异常先拉 `expdb` 取证**：做关键测试前建议先清空 `expdb`（`fastboot erase expdb`）；若出现异常重启、卡死或自动回落，第一动作是拉取崩溃日志再排查：
 
-```bash
+```
+
 python scripts/diag_expdb.py --serial <SERIAL>
 ```
 
@@ -284,6 +288,8 @@ python scripts/diag_expdb.py --serial <SERIAL>
 | 刷写被拒绝，提示不能在 `fastbootd` 或禁止 `--disable-verification` | 镜区只能在原生 bootloader fastboot 刷写，且严禁关闭校验 | 运行 `fastboot reboot-bootloader` 回到原生 bootloader，并去掉 `--disable-verification` |
 | 在尚未适配的原厂机上运行 `oem stg1` / `diag_expdb.py` / `fastboot boot` 报错 | 这些命令均由 LK-Forge 镜区提供，原厂 LK 并不支持 | 先完成 Step 1–3 离线构建与仿真，将镜区刷入工作槽并冷启动进入 LK-Forge 后再调用 |
 | `port_wizard.py` 提示检测到 ARMv7（32 位）镜像 | 一键镜区扫描与构建链仅面向 ARM64 LK2 | 跨架构 C 槽区开发请转至 [**跨架构 C 槽区开发指南**](./SLOT-C-GUIDE_zh-CN.md) |
+| 用 `slot_ctl.py install-fbui` 安装后当次开机看不到变化 | 槽模块是**开机时**由 loader 从工作槽读入内存的，`oem stg1` 覆盖闪存不会刷新已载入的那一份 | 安装完先 `fastboot reboot-bootloader`（或重启）再验证 |
+| WSL 驱动 Windows 版 `fastboot.exe` 时 `fastboot stage` 报 `cannot load` | `fastboot stage <file>` 由 fastboot 自己打开文件，它看不到 Linux 路径 | 传 `--stage-dir /mnt/c/...`（或设 `LK_FORGE_STAGE_DIR` 指向 /mnt/<盘> 下的目录），工具会自动转成 `C:\...` 交给 fastboot |
 
 ---
 

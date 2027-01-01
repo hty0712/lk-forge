@@ -72,7 +72,20 @@ The reason is practical: if a hook in the work slot misbehaves, hangs, or trigge
 
 ## 4. Supported Reference Device vs. Porting a New Device
 
-- **Hardware-verified reference device**: **iQOO Z8 (MT6896)** (`profiles/devices/vivo/iqoo-z8/fw/os5-v24.toml`).
+Hardware-verified devices (the table *is* the capability boundary -- anything not
+listed should be treated as unported):
+
+| Device | Platform / LK | Profile | Verified capabilities |
+|---|---|---|---|
+| **iQOO Z8** | MT6896 · ARM64 LK2 · A/B | `profiles/devices/vivo/iqoo-z8/fw/os5-v24.toml` | Full L0-L3: write guard, `oem stg1` + SLTX, `fetch:` readback, Classic ABL / Deep Space Aurora slot UI, RAM `fastboot boot`, `.efi` UEFI handoff |
+| **Xiaomi xaga** (Redmi Note 11T Pro) | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | Write guard + `expdb` logging, `oem stg1` + SLTX, `fbui_xaga` boot-menu slot module (early/warning-screen badge), `fetch:` readback, RAM `fastboot boot` (via `AvbOps->get_preloaded_partition`); **no UEFI stack, so no `.efi` handoff** |
+
+> xaga's stock LK boots through `mt_boot -> boot_linux_fdt` and ships no UEFI
+> loader; its RAM `fastboot boot` also needs no AVB footer synthesis, because
+> verification errors are already tolerated in the Orange-State boot state.
+> A feature can exist on one device and not on another -- read the table instead
+> of assuming the Z8 feature set carries over.
+
 - **Other MediaTek ARM64 devices**: Use the built-in porting wizard together with your own stock `lk.img` to locate symbols and verified caves.
 
 > [!CAUTION]

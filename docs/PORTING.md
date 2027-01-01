@@ -45,7 +45,7 @@ Before connecting any device, verify the entire offline toolchain locally (never
 python verify/run_all.py
 ```
 
-This runs 13 mandatory offline checks (skeleton, profile validation, diff gates, and Unicorn ARM64 emulation), plus an optional 14th end-to-end build and lifecycle check when a reference stock image is configured in `.env.local`.
+This runs 16 mandatory offline checks (skeleton, profile validation, diff gates, Unicorn emulation, ...), plus two stock-image-conditional checks when a stock image is configured in `.env.local` (or the environment): `EMU_V24` (Z8 end-to-end lifecycle) and `EMU_XAGA` (xaga mirror hooks + slot module).
 
 ---
 
@@ -177,8 +177,9 @@ python scripts/scan_holes.py --stock /path/to/stock-lk.img \
 ```
 
 - **Never flip `exec_verified = true` blindly**: static zero-byte scanning cannot prove that the MMU maps a region as `RO+X`. Verify page-table permissions or runtime execution first, then set `exec_verified = true` with a non-empty `provenance` note.
-- **Respect loader size bounds**: the resident loader must stay strictly inside its verified mirror cave (880 B hard cap on the reference device; overflowing refuses the build). Temporary host-staged payloads sent via `oem stg1` run in the RAM download buffer and must never be placed in mirror caves.
+- **Respect loader size bounds**: the resident loader must stay strictly inside its verified mirror cave (the cap comes from that device's profile cave, e.g. 880 B on the iQOO Z8; overflowing refuses the build). Temporary host-staged payloads sent via `oem stg1` run in the RAM download buffer and must never be placed in mirror caves.
 - **Optional on-device write guard (`write_guard` & `CAP_WRITE_GUARD`)**: `[features].write_guard` defaults to `true`, enabling `POLICY`-aware write protection for the fallback slot and `preloader` and setting `CAP_WRITE_GUARD` in `L1ApiTable`. If you disable it (`write_guard = false` or `--no-write-guard`), `CAP_WRITE_GUARD = 0` and both boot menu themes automatically hide the `FALLBACK_RO` / `PRELOADER_RO` toggles so no dead switches appear.
+- **Slot UI backend (`[slot_ui].backend`)**: `core/slot_ui.py` is the single registry of which slot module a profile may ship; `build-verify` artifacts and `slot_ctl.py install-fbui` both dispatch through it. The default `fbui_pro` (Ambient + AMBA assets + Classic ABL) requires the profile's `fbui_pro` symbol set; a device-local renderer declares `backend = "fbui_xaga"` instead (L1 API table only, no `fbui_pro` symbols, artifact `fbui_xaga.sltx`, installed with `install-fbui --style xaga`). An unknown backend name fails the build instead of silently falling back to another device's module.
 
 ---
 
@@ -259,9 +260,12 @@ python scripts/slot_ctl.py --serial <SERIAL> \
   policy --enable --dbglog on --banner on
 ```
 
+> `--style` must match the profile's `[slot_ui].backend` (see [three-tier profile notes](../profiles/README.md)): `fbui_pro` uses `--style ambient` or `--style pro`, `fbui_xaga` uses `--style xaga`. A reboot is required before the newly installed module takes effect (the loader reads it into RAM at boot).
+
 6. **Always pull `expdb` on failure**: erase `expdb` before risky tests (`fastboot erase expdb`). If the device reboots unexpectedly, hangs, or falls back, pull the crash log before changing anything:
 
-```bash
+```
+
 python scripts/diag_expdb.py --serial <SERIAL>
 ```
 
@@ -284,6 +288,8 @@ python scripts/diag_expdb.py --serial <SERIAL>
 | Flashing rejected due to `fastbootd` or `--disable-verification` | Mirrors must only be flashed in native bootloader fastboot without disabling verification | Run `fastboot reboot-bootloader` and drop `--disable-verification` |
 | `oem stg1` / `diag_expdb.py` / `fastboot boot` fail on a stock device | Those commands are LK-Forge mirror extensions, not stock LK features | Complete Steps 1–3 offline, flash the mirror to your work slot, and cold-boot into LK-Forge first |
 | `port_wizard.py` reports an ARMv7 (32-bit) image | The automated mirror scanner/builder targets ARM64 LK2 | Follow [**Cross-Arch C Slot SDK**](./SLOT-C-GUIDE.md) for ARMv7 slot module development |
+| `slot_ctl.py install-fbui` seems to have no effect in the current boot | The slot module is read from the work slot into RAM by the loader **at boot**; an `oem stg1` overwrite does not refresh the copy already loaded | Run `fastboot reboot-bootloader` (or reboot) after installing, then verify |
+| `fastboot stage` fails with `cannot load` while driving a Windows `fastboot.exe` from WSL | `fastboot stage <file>` makes the fastboot binary open the file itself, and it cannot see Linux paths | Pass `--stage-dir /mnt/c/...` (or set `LK_FORGE_STAGE_DIR` to a directory under `/mnt/<drive>`); the tools convert it to `C:\...` for fastboot |
 
 ---
 

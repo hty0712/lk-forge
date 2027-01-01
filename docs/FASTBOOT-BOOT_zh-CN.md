@@ -123,6 +123,8 @@ fastboot boot /path/to/app.efi
 - **离线 Unicorn 单元测试**（零设备即可在电脑运行）：
   - `python verify/emu_fbboot.py`：验证 `"boot"` 命令注册、非法参数失败闭合，以及转发过程不破坏 `dputc_cb`。
   - `python verify/emu_fbboot_avb.py`：验证 8 组端到端用例（仅 1 次 32 B 垫片堆分配、`mblock_alloc` + `vmm_alloc_physical` 暂存、`AvbOps->get_preloaded_partition` 命中与负控制、UAF 防护、OOM 失败闭合、裸镜像自动合成 `AVB0`/`AVBf` 与 `stage_size` 上界、已有 `AVBf` 逐字节保留、超大裸镜像保护）。
-- **真机表现**：在参考机型 iQOO Z8 上，原厂带 AVB 尾的镜像与无签名裸 `boot.img` 均可通过 `fastboot boot` 正常引导进系统，且实测 `boot_a` 分区零刷写。
+- **真机表现**：
+  - 参考机型 **iQOO Z8**：原厂带 AVB 尾的镜像与无签名裸 `boot.img` 均可通过 `fastboot boot` 正常引导进系统，且实测 `boot_a` 分区零刷写。
+  - **小米 xaga**（2.5 节变体）：`fastboot boot` 一个改过内核 cmdline 的 64 MiB `boot.img` 能正常进 Android，`/proc/cmdline` 里能看到只有 RAM 镜像才带的标记，`boot_a`/`boot_b` 的 sha256 前后一致（零刷写）。
 
 槽位策略与设备移植步骤请参阅 [**上手与新机型移植手册**](./PORTING_zh-CN.md)。

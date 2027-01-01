@@ -57,7 +57,7 @@ This index breaks **LK-Forge** into **four progressive layers (L0 → L3)** so p
 ### L2: RAM `fastboot boot` & UEFI Handoff
 
 - **Events**: `EVT_FASTBOOT_BOOT (5)`, `EVT_ISSUE_TICKET (6)`, `EVT_BOOT_BANNER (4)`.
-- **Trimming note**: If OEM LK stripped `fastboot boot`, register `"boot"` via `fastboot_register` and route to `EVT_FASTBOOT_BOOT`. Older MTK LK1 targets without `mblock_alloc` / `vmm_alloc_physical` can plug in their native RAM reservation helper while reusing the same AVB0/AVBf footer synthesis logic.
+- **Trimming note**: If OEM LK stripped `fastboot boot`, register `"boot"` via `fastboot_register` and route to `EVT_FASTBOOT_BOOT`. Older MTK LK1 targets without `mblock_alloc` / `vmm_alloc_physical` can plug in their native RAM reservation helper while reusing the same AVB0/AVBf footer synthesis logic. If the device already boots in the Orange-State (open) state with `boot_vfy_policy() == 0`, no AVB footer synthesis is needed at all: like xaga, just hand the staging buffer to `AvbOps->get_preloaded_partition` (static `AvbOps` + 0x20, NULL in stock) and let the stock `load_vfy_boot -> boot_linux_fdt` chain run (see section 2.5 of the [RAM `fastboot boot` Guide](./FASTBOOT-BOOT.md)).
 - **Verification**: `python verify/emu_fbboot.py`, `python verify/emu_fbboot_avb.py`; details in [**RAM `fastboot boot` & UEFI Handoff**](./FASTBOOT-BOOT.md).
 
 ### L3: Dual-Theme UI, 60 FPS Micro-Animations & Live USB Bar
@@ -79,10 +79,10 @@ OEM customizations across MediaTek LK1 / LK2 typically diverge in six areas. Che
 
 | Area | vivo / iQOO (Reference) | OPPO / realme / OnePlus (OPLUS) | Xiaomi / Redmi & Generic MTK | Porting Guidance |
 |---|---|---|---|---|
-| **LK Generation & Arch** | Z8: ARM64 LK2; Y7s: ARMv7 LK1 | Newer models ARM64 LK2; older models ARMv7 LK1 | Newer ARM64 LK2; older ARMv7 LK1 | Run `port_wizard.py scan` first; ARMv7/LK1 follows `core/arm32_mirror.py` + `slot_c/` |
+| **LK Generation & Arch** | Z8: ARM64 LK2; Y7s: ARMv7 LK1 | Newer models ARM64 LK2; older models ARMv7 LK1 | Newer ARM64 LK2 (verified: xaga on MT6895); older ARMv7 LK1 | Run `port_wizard.py scan` first; ARMv7/LK1 follows `core/arm32_mirror.py` + `slot_c/` |
 | **Slot & Partition Layout** | Z8: A/B (`lk_a`/`lk_b`); Y7s: non-A/B (`lk`/`lk2`) | Mix of A/B and non-A/B; often adds `oplusreserve*` / UFS write-protect policies | Mostly A/B on recent models | Inspect partition table and verified fallback path first; never assume `lk_a`/`lk_b` names |
 | **Preloader Signing Policy** | CERT2 hash-override or target-specific signing policy | Some targets add OEM header/verification checks | Standard MTK Verified Boot / CERT2 | Verify minimal bootability via [**Compatibility Guide**](./COMPATIBILITY.md) before porting features |
-| **Fastboot Registration & Buffer** | Standard `fastboot_register` + download buffer | OEM wrappers around command dispatch, download buffer, or `flash` hook sites | Close to stock MTK with minor OEM commands | Start with L0 Write Guard + `PING` before wiring `EVT_USB_STATUS` |
+| **Fastboot Registration & Buffer** | Standard `fastboot_register` + download buffer | OEM wrappers around command dispatch, download buffer, or `flash` hook sites | Close to stock MTK with minor OEM commands; xaga has no `fastboot boot` and no UEFI stack, download buffer via `mblock_alloc` | Start with L0 Write Guard + `PING` before wiring `EVT_USB_STATUS` |
 | **Display Flush (FB / DSI)** | Partial `mt_disp_update` (BGRA / ARGB8888) | Stride and pixel format may differ from panel width (e.g. 1088 stride or RGBA/RGB565) | Occasional custom stride on budget/dual panels | Confirm exact `fb_stride` and pixel order in `SlotUiExt` before enabling L3 |
 | **Crash Log Ring (`expdb`)** | 2 MiB tail ring inside `expdb` | `expdb` size/offset varies; some models use additional OEM log partitions | Mostly standard MTK `expdb` | Measure real `expdb` partition size and set `SLOT_EXPDB_RING_OFF` accordingly |
 

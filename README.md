@@ -41,7 +41,7 @@
 Three quick checks before you start:
 
 1. **Architecture**: The one-click mirror build and porting wizard target **ARM64 MediaTek LK2** devices. If you are on an older **ARMv7 (32-bit)** device, you can still build cross-arch C slot modules with [`slot_c/`](./docs/SLOT-C-GUIDE.md), though the mirror side requires manual target bring-up.
-2. **Ready-made profile vs. porting**: **iQOO Z8 (MT6896)** ships with a complete, hardware-verified profile. Other MediaTek ARM64 devices can be brought up step by step with the built-in porting wizard; never flash another device's image onto yours.
+2. **Ready-made profile vs. porting**: **iQOO Z8 (MT6896, full L0-L3)** and **Xiaomi xaga / Redmi Note 11T Pro (MT6895, no UEFI stack -- no `.efi` handoff)** ship with hardware-verified profiles; the device table in the [Compatibility Guide](./docs/COMPATIBILITY.md) is the capability boundary. Other MediaTek ARM64 devices can be brought up step by step with the built-in porting wizard; never flash another device's image onto yours.
 3. **Prerequisites**: You need the **stock `lk.img`** matching your current firmware, a Preloader boot policy that can run a modified (or re-signed) LK image, and an untouched A/B fallback slot. See the full checklist in [**Can I Use LK-Forge on My Device?**](./docs/COMPATIBILITY.md).
 
 ## Documentation & Guides

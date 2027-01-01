@@ -60,6 +60,7 @@
 - **裁剪提示**：
   - 若目标厂商 LK 已经把 `fastboot boot` 删除或阉割，优先通过 `fastboot_register("boot", ...)` 注册并转交 `EVT_FASTBOOT_BOOT`；
   - 若目标机内存分配器不是 `mblock_alloc` + `vmm_alloc_physical`（例如老 MTK LK1 只有线性堆或固定下载区），改用目标平台对应的物理内存保留接口即可，AVB0/AVBf 尾合成逻辑与上层协议完全通用。
+  - 若目标机本来就在 Orange-State（开放）启动态下启动、`boot_vfy_policy()` 为 0，则**不需要合成 AVB 尾**：像 xaga 那样只把暂存缓冲挂到 `AvbOps->get_preloaded_partition`（静态 `AvbOps` + 0x20，原厂为 NULL），其余分区自动回落读闪存，原厂 `load_vfy_boot → boot_linux_fdt` 链照常跑完（详见 [RAM `fastboot boot` 指南](./FASTBOOT-BOOT_zh-CN.md) 2.5 节）。
 - **验证入口**：`python verify/emu_fbboot.py`、`python verify/emu_fbboot_avb.py`；原理见 [**RAM `fastboot boot` 与 UEFI 交棒**](./FASTBOOT-BOOT_zh-CN.md)。
 
 ### L3：双主题 UI、60 FPS 微动画与实时 USB 状态栏（第四阶段目标）
@@ -81,10 +82,10 @@
 
 | 差异维度 | vivo / iQOO（当前参考机） | OPPO / 真我 / 一加（OPLUS 系） | 小米 / Redmi 及通用 MTK | 移植应对建议 |
 |---|---|---|---|---|
-| **LK 世代与架构** | Z8 为 ARM64 LK2；Y7s 为 ARMv7 LK1 | 新机多为 ARM64 LK2，部分老机为 ARMv7 LK1 | 新机 ARM64 LK2，老机 ARMv7 LK1 | 先用 `port_wizard.py scan` 确认架构与符号；LK1/ARMv7 走 `core/arm32_mirror.py` + `slot_c/` 模式 |
+| **LK 世代与架构** | Z8 为 ARM64 LK2；Y7s 为 ARMv7 LK1 | 新机多为 ARM64 LK2，部分老机为 ARMv7 LK1 | 新机 ARM64 LK2（已验 xaga：MT6895 ARM64 LK2）；老机 ARMv7 LK1 | 先用 `port_wizard.py scan` 确认架构与符号；LK1/ARMv7 走 `core/arm32_mirror.py` + `slot_c/` 模式 |
 | **槽位与分区结构** | Z8 为 A/B（`lk_a`/`lk_b`）；Y7s 为非 A/B（`lk`/`lk2`） | 存在 A/B 与非 A/B 混用，且常见 `oplusreserve*` / UFS 写保护策略 | 多数新机 A/B，老机非 A/B | 必须先实测只读分区列表与回落槽，绝不假设 `lk_a`/`lk_b` 命名一致 |
 | **Preloader 验签策略** | 视机型需 CERT2 hash-override 或原厂重签策略 | 部分机型对镜像头/校验块有额外 OEM 校验 | 视机型启用 MTK Verified Boot / CERT2 | 先看 [**设备兼容性判断指南**](./COMPATIBILITY_zh-CN.md)，确认能引导最小修改镜像再做功能移植 |
-| **Fastboot 命令表与下载区** | 标准 `fastboot_register` + 下载缓冲 | 部分版本对命令权限、下载缓冲地址或 `flash` 钩子位置做了 OEM 封装 | 接近 MTK 原生，偶有小米自定义 OEM 命令 | 先只接 L0 写守卫 + `PING` 验证命令注册，再接 `EVT_USB_STATUS` |
+| **Fastboot 命令表与下载区** | 标准 `fastboot_register` + 下载缓冲 | 部分版本对命令权限、下载缓冲地址或 `flash` 钩子位置做了 OEM 封装 | 接近 MTK 原生，偶有小米自定义 OEM 命令；xaga 无 `fastboot boot`、无 UEFI 栈，下载缓冲走 `mblock_alloc` | 先只接 L0 写守卫 + `PING` 验证命令注册，再接 `EVT_USB_STATUS` |
 | **显示刷新（FB / DSI）** | 支持 `mt_disp_update` 局部刷新（ARGB8888 / BGRA） | 步幅（stride）与像素格式可能与屏宽不同（如 1088 对齐或 RGB565/RGBA） | 部分低端屏或双屏机型 stride 特殊 | 先在 `SlotUiExt` 准确填写真实 `fb_stride` 与像素字节序，再点亮 L3 |
 | **崩溃日志与取证分区** | `expdb` 尾部 2 MiB 环形缓冲 | `expdb` 大小或偏移可能因平台变化，部分机型另有 OEM 日志分区 | 标准 MTK `expdb` 居多 | 先实测 `expdb` 分区总大小并配置 `SLOT_EXPDB_RING_OFF` |
 
