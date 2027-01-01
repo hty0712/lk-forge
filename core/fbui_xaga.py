@@ -126,6 +126,15 @@ AVB_PRELOAD_VA = AVB_OPS_VA + 0x20
 BOOT_MAGIC_WORD = 0x52444E41
 
 # Colours (XRGB8888, same encoding as the on-device pixel probe 0xFF00FF00)
+# ---- theme palettes (selected at runtime from POLICY_FLAG_UI_CLASSIC) --------
+# Ambient (default): the deep-space blue used since the first xaga menu build.
+# Classic: high-contrast mono/terminal look (black bg, white inverse selection).
+FLAG_UI_CLASSIC = 1 << 10            # core/policy.py FLAG_UI_CLASSIC (bit10)
+
+PAL_BG, PAL_BAND, PAL_ACCENT, PAL_TITLE = 0, 1, 2, 3
+PAL_SEL_BOX, PAL_SEL_TEXT, PAL_BOX, PAL_TEXT, PAL_FOOT = 4, 5, 6, 7, 8
+PAL_LEN = 9
+
 C_BG = 0xFF0A0F1C
 C_BAND = 0xFF10203A
 C_ACCENT = 0xFF2F81F7
@@ -135,6 +144,16 @@ C_SEL_TEXT = 0xFFFFFFFF
 C_BOX = 0xFF121C2E
 C_TEXT = 0xFF8BA3C7
 C_FOOT = 0xFF6E7F99
+
+PAL_AMBIENT = (C_BG, C_BAND, C_ACCENT, C_TITLE, C_SEL_BOX, C_SEL_TEXT,
+               C_BOX, C_TEXT, C_FOOT)
+PAL_CLASSIC = (0xFF000000, 0xFF161616, 0xFF00C853, 0xFFFFFFFF,
+               0xFFFFFFFF, 0xFF000000, 0xFF1C1C1C, 0xFFD0D0D0, 0xFF9E9E9E)
+
+# The 64 KiB RW scratch (arena + 2 MiB) holds the pointer to the active palette.
+# +0x00..+0x28 belong to the RAM fastboot-boot state, so the theme pointer lives
+# safely past it.
+PAL_SCRATCH_OFF = 0x40
 C_BRAND = 0xFF44536B
 
 TITLE = b"LK-FORGE  XAGA"
@@ -179,6 +198,30 @@ def _entry_addr(reg: str, index_reg: str) -> str:
         _mov64(reg, MENU_TABLE_VA)
         + f"\n    lsl w13, {index_reg}, #{shift}\n"
         + f"    add {reg}, {reg}, w13, uxtw\n"
+    )
+
+
+def _scratch(reg: str = "x9") -> str:
+    """reg = (adr(xg_preload) & ~0x1FFFFF) + STAGE_SCRATCH_OFF (the RW scratch)."""
+    return (
+        f"    adr  {reg}, xg_preload\n"
+        f"    lsr  {reg}, {reg}, #21\n"
+        f"    lsl  {reg}, {reg}, #21\n"
+        f"    add  {reg}, {reg}, #{STAGE_SCRATCH_OFF}\n"
+    )
+
+
+def _color(reg: str, idx: int) -> str:
+    """Load a colour from the active palette (pointer parked in the RW scratch).
+
+    Emitted as `scratch -> palette pointer -> colour word`; every colour site can
+    use it because fill_rect/draw_text clobber x0..x17, so no register can carry
+    the pointer across a call.
+    """
+    return (
+        _scratch("x9")
+        + f"    ldr  x9, [x9, #{PAL_SCRATCH_OFF}]\n"
+        + f"    ldr  {reg}, [x9, #{idx * 4}]"
     )
 
 
@@ -418,10 +461,10 @@ dr_ord_done:
     sub w2, w24, w2, lsl #1             // box width
     mov w3, w14                         // box height
     cbz w21, dr_bg_off
-{_mov32("w4", C_SEL_BOX)}
+{_color("w4", PAL_SEL_BOX)}
     b dr_bg_go
 dr_bg_off:
-{_mov32("w4", C_BOX)}
+{_color("w4", PAL_BOX)}
 dr_bg_go:
     bl fill_rect
     // ---- label ----
@@ -443,10 +486,10 @@ dr_bg_go:
     ldr x2, [x12, #{MENU_LABEL_OFF}]
     mov w3, #{ITEM_SCALE}
     cbz w21, dr_tx_off
-{_mov32("w4", C_SEL_TEXT)}
+{_color("w4", PAL_SEL_TEXT)}
     b dr_tx_go
 dr_tx_off:
-{_mov32("w4", C_TEXT)}
+{_color("w4", PAL_TEXT)}
 dr_tx_go:
     bl draw_text
 dr_ret:
@@ -515,28 +558,28 @@ xg_early:
     mov w1, w21
     mov w2, #{BADGE_W}
     mov w3, #{BADGE_H}
-{_mov32("w4", C_BAND)}
+{_color("w4", PAL_BAND)}
     bl fill_rect
     // ---- top accent bar ----
     mov w0, w20
     mov w1, w21
     mov w2, #{BADGE_W}
     mov w3, #4
-{_mov32("w4", C_ACCENT)}
+{_color("w4", PAL_ACCENT)}
     bl fill_rect
     // ---- brand text ----
     add w0, w20, #16
     add w1, w21, #8
     adr x2, s_brand1
     mov w3, #2
-{_mov32("w4", C_TITLE)}
+{_color("w4", PAL_TITLE)}
     bl draw_text
     // ---- slot line ----
     add w0, w20, #16
     add w1, w21, #42
     adr x2, s_brand2
     mov w3, #1
-{_mov32("w4", C_FOOT)}
+{_color("w4", PAL_FOOT)}
     bl draw_text
     // ---- display refresh ----
     mov w0, #0
@@ -1043,19 +1086,19 @@ draw_ui:
 """,
         # background
         "    mov w0, #0\n    mov w1, #0\n    mov w2, w24\n    mov w3, w25\n",
-        _mov32("w4", C_BG), "\n    bl fill_rect\n",
+        _color("w4", PAL_BG), "\n    bl fill_rect\n",
         # header band h/8
         "    mov w0, #0\n    mov w1, #0\n    mov w2, w24\n    lsr w3, w25, #3\n",
-        _mov32("w4", C_BAND), "\n    bl fill_rect\n",
+        _color("w4", PAL_BAND), "\n    bl fill_rect\n",
         # accent line
         "    mov w0, #0\n    lsr w1, w25, #3\n    mov w2, w24\n    mov w3, #6\n",
-        _mov32("w4", C_ACCENT), "\n    bl fill_rect\n",
+        _color("w4", PAL_ACCENT), "\n    bl fill_rect\n",
         # title (centred in the header band, scale 3)
         f"    sub w0, w24, #{_text_px(TITLE, TITLE_SCALE)}\n",
         "    lsr w0, w0, #1\n"
         f"    lsr w1, w25, #4\n    sub w1, w1, #{FONT_H * TITLE_SCALE // 2}\n",
         "    adr x2, s_title\n    mov w3, #%d\n" % TITLE_SCALE,
-        _mov32("w4", C_TITLE), "\n    bl draw_text\n",
+        _color("w4", PAL_TITLE), "\n    bl draw_text\n",
     ]
 
     # ---- rows: one draw_row() per stock entry (skips invalid entries) ------
@@ -1082,7 +1125,7 @@ du_update:
     sub w1, w25, w13
     adr x2, s_foot
     mov w3, #{FOOTER_SCALE}
-{_mov32("w4", C_FOOT)}
+{_color("w4", PAL_FOOT)}
     bl draw_text
 // ---- brand + slot line ----
     mov w0, w20
@@ -1127,6 +1170,11 @@ def _emit_rodata(work_slot: str) -> str:
     parts.append('s_rui_cls: .asciz "UI:CLASSIC_OK"\n')
     parts.append('s_rui_none: .asciz "UI:NONE"\n')
     parts.append('s_rexpdb: .asciz "expdb"\n')
+    parts.append("\n    .balign 4\n")
+    parts.append("pal_ambient:\n    .word " + ", ".join(
+        f"0x{c:08X}" for c in PAL_AMBIENT) + "\n")
+    parts.append("pal_classic:\n    .word " + ", ".join(
+        f"0x{c:08X}" for c in PAL_CLASSIC) + "\n")
     parts.append("\n    .balign 16\n")
     parts.append(_db_blob("font_tbl", FONT_8X16))
     parts.append("\n")
@@ -1175,6 +1223,17 @@ entry:
     lsl w26, w24, #%d
     ldr x27, [x19, #%d]
     cbz x27, xg_ret0
+
+    // theme: boot_slot_loader stamped POLICY flags into ui_state.policy_flags
+    // (+0x34); FLAG_UI_CLASSIC picks the mono palette, everything else stays on
+    // the Ambient colours.  The pointer is parked in the RW scratch because no
+    // callee-saved register is free in the drawing paths.
+    ldr w9, [x27, #0x34]
+    tst w9, #%d
+    adr x10, pal_ambient
+    adr x11, pal_classic
+    csel x10, x11, x10, ne
+%s    str  x10, [x9, #%d]
 
     cmp w20, #1
     b.eq xg_early
@@ -1232,6 +1291,9 @@ xg_epi:
                 API_GD_PTR, GD_FRAME_ADDR, GD_WIDTH, GD_HEIGHT,
                 2,  # lsl #2 == 4 bytes per pixel
                 API_UI_STATE,
+                FLAG_UI_CLASSIC,        # tst w9, #FLAG_UI_CLASSIC
+                _scratch("x9"),         # scratch pointer -> active palette
+                PAL_SCRATCH_OFF,
                 EVT_FASTBOOT_BOOT,      # dispatch: cmp w20, #EVT_FASTBOOT_BOOT
                 EVT_REMOTE_CMD,         # dispatch: cmp w20, #EVT_REMOTE_CMD
                 EVT_ISSUE_TICKET,       # dispatch: cmp w20, #EVT_ISSUE_TICKET

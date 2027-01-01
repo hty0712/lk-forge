@@ -78,11 +78,22 @@ listed should be treated as unported):
 | Device | Platform / LK | Profile | Verified capabilities |
 |---|---|---|---|
 | **iQOO Z8** | MT6896 · ARM64 LK2 · A/B | `profiles/devices/vivo/iqoo-z8/fw/os5-v24.toml` | Full L0-L3: write guard, `oem stg1` + SLTX, `fetch:` readback, Classic ABL / Deep Space Aurora slot UI, RAM `fastboot boot`, `.efi` UEFI handoff |
-| **Xiaomi xaga** (Redmi Note 11T Pro) | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | Write guard + `expdb` logging, `oem stg1` + SLTX, `oem stg1 remote` diagnostics (PING / STATUS / UI_STATE / 64 B `expdb` paging), **panic takeover** (`_panic` marks the next boot for fastboot and resets instead of spinning, keeping the crash context in `expdb`), **L2**: `EVT_ISSUE_TICKET` (a `fastboot reboot` adds one `POLICY.boot_ticket`, which is what lets the forced gate pass a single boot), Orange-State warning 5 s -> 0.3 s (gated on `FLAG_SLOT_EXEC`), `fbui_xaga` boot-menu slot module (early/warning-screen badge), `fetch:` readback, RAM `fastboot boot` (via `AvbOps->get_preloaded_partition`); **no UEFI stack, so no `.efi` handoff** |
+| **Xiaomi xaga** (Redmi Note 11T Pro) | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | Write guard + `expdb` logging, `oem stg1` + SLTX, `oem stg1 remote` diagnostics (PING / STATUS / UI_STATE / 64 B `expdb` paging), **panic takeover** (`_panic` marks the next boot for fastboot and resets instead of spinning, keeping the crash context in `expdb`), **L2**: `EVT_ISSUE_TICKET` (a `fastboot reboot` adds one `POLICY.boot_ticket`, which is what lets the forced gate pass a single boot), Orange-State warning 5 s -> 0.3 s (gated on `FLAG_SLOT_EXEC`), **partial L3**: `FLAG_UI_CLASSIC` theme switch (menu + badge palettes via `slot_ctl.py policy --ui classic|ambient`), `fbui_xaga` boot-menu slot module (early/warning-screen badge), `fetch:` readback, RAM `fastboot boot` (via `AvbOps->get_preloaded_partition`); **no UEFI stack, so no `.efi` handoff** |
 
 > xaga's stock LK boots through `mt_boot -> boot_linux_fdt` and ships no UEFI
 > loader; its RAM `fastboot boot` also needs no AVB footer synthesis, because
 > verification errors are already tolerated in the Orange-State boot state.
+> xaga's L3 status (measured): the panel is LCD, so **AOD burn-in saver does not apply**;
+> `mt_disp_update` ignores its (x,y,w,h) arguments and commits the whole frame every time (the
+> `0x51020410` global it reads is the framebuffer base; the four words printed as "ROI" are just a
+> debug dump) at **2.2 ms per call** (50 calls = 110 ms, measured with a STG1RUN probe writing
+> `lk_a@0x783000`) -- so 60 FPS animation is inside the budget. Shipped so far: the
+> `FLAG_UI_CLASSIC` palette switch. The `slot_c/` ARM64 slot is 58008 B (SLTX 58040 B, under the
+> 64 KiB cap) and its 26-entry `L1ApiTable` matches xaga slot-for-slot, so it is a viable route for
+> the Aurora asset pack / animations later; three adapters are still missing: `api->key_pressed` is
+> `detect_key(key_index)` on xaga (a key *code* on Z8/Y7s), `video_ctx`/`pwr_seq_ptr` are NULL and
+> must be tolerated, and `SlotUiExt` ("LXE3", asset offset + device strings) is only passed by the
+> ARMv7 mirror today.
 > xaga's ticket and warning-delay hooks are both POLICY-gated. `fastboot reboot` ends in `cmd_reboot`, so the
 > EVT_ISSUE_TICKET(6) trampoline hangs off that `bl platform_halt`; the slot module reads, verifies,
 > increments and writes back `POLICY@0x7F0000` with its own IEEE CRC32 and refuses corrupt pages or short

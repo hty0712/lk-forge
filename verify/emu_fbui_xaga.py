@@ -47,6 +47,9 @@ from core.fbui_xaga import (  # noqa: E402
     EVT_ISSUE_TICKET,
     EVT_REMOTE_CMD,
     POLICY_MAX_TICKET,
+    PAL_AMBIENT,
+    PAL_CLASSIC,
+    FLAG_UI_CLASSIC,
     EXPDB_MAX_PAGES,
     EXPDB_PAGE_SIZE,
     EXPDB_RING_OFF,
@@ -178,6 +181,7 @@ EMU_STAGE_MAX = 0x10000
 WIDTH = 1080
 HEIGHT = 2460
 POLICY_OFF = MX.POLICY_OFF           # work slot POLICY page offset (0x7F0000)
+UI_POLICY_FLAGS_OFF = 0x34           # UiState.policy_flags (stamped by the loader)
 
 
 class Emu:
@@ -336,10 +340,11 @@ class Emu:
         self.valid = tuple(valid)
         self.uc.mem_write(MENU_TABLE_VA, bytes(blob))
 
-    def set_ui(self, sel: int, drawn: int) -> None:
+    def set_ui(self, sel: int, drawn: int, flags: int = 0) -> None:
         ui = bytearray(0x48)
         struct.pack_into("<I", ui, UI_SEL_OFF, sel)
         struct.pack_into("<I", ui, UI_DRAWN_OFF, drawn)
+        struct.pack_into("<I", ui, UI_POLICY_FLAGS_OFF, flags)
         self.uc.mem_write(UI_STATE, bytes(ui))
 
     def ui_word(self, off: int) -> int:
@@ -857,6 +862,55 @@ def main() -> int:
         failures.append("ticket: short read must decline without writing")
     emu.expdb_read_ret = None
 
+    # 16. theme palette: ui_state.policy_flags bit10 (FLAG_UI_CLASSIC) switches
+    #     every colour the module paints (pal_ambient is the default and must stay
+    #     byte-identical, which the earlier cases already pin).
+    C_BG_A, C_BAND_A, C_ACC_A = PAL_AMBIENT[0], PAL_AMBIENT[1], PAL_AMBIENT[2]
+    C_BG_C, C_BAND_C, C_ACC_C = PAL_CLASSIC[0], PAL_CLASSIC[1], PAL_CLASSIC[2]
+    if not (C_BG_A != C_BG_C and C_BAND_A != C_BAND_C and C_ACC_A != C_ACC_C):
+        failures.append("theme: classic palette must differ from ambient")
+
+    # 16a. classic: logo draw paints classic bg / band / accent, and the
+    #      selected row box uses the inverse (white box, black text)
+    emu.set_ui(sel=0, drawn=0, flags=FLAG_UI_CLASSIC)
+    emu.disp_calls = 0
+    if emu.call(2, 0) != 1:
+        failures.append("theme: classic logo must still claim")
+    if emu.px(0, 0) != C_BAND_C:
+        failures.append(f"theme: classic band pixel {emu.px(0, 0):#x} != "
+                        f"{C_BAND_C:#x}")
+    if emu.px(WIDTH - 1, HEIGHT >> 3) != C_ACC_C:
+        failures.append(f"theme: classic accent pixel "
+                        f"{emu.px(WIDTH - 1, HEIGHT >> 3):#x} != {C_ACC_C:#x}")
+    if emu.count(PAL_CLASSIC[4]) == 0:                 # selected-row box
+        failures.append("theme: classic selected-row box colour not painted")
+    if emu.count(PAL_CLASSIC[5]) == 0:                 # inverse label text
+        failures.append("theme: classic inverse label text not painted")
+    if emu.count(C_BG_A) != 0 or emu.count(C_BAND_A) != 0:
+        failures.append("theme: classic draw leaked ambient colours")
+
+    # 16b. ambient (flags without bit10) paints the ambient palette, and other
+    #      flag bits must not switch the theme
+    emu.set_ui(sel=0, drawn=0, flags=0x301)
+    if emu.call(2, 0) != 1:
+        failures.append("theme: ambient logo must claim")
+    if emu.px(0, 0) != C_BAND_A:
+        failures.append(f"theme: ambient band pixel {emu.px(0, 0):#x} != "
+                        f"{C_BAND_A:#x}")
+    if emu.count(C_BAND_C) != 0:
+        failures.append("theme: ambient draw leaked classic colours")
+
+    # 16c. the early badge (EVT 1) follows the same palette
+    emu.set_ui(sel=0, drawn=0, flags=FLAG_UI_CLASSIC)
+    if emu.call(1, 0) != 0:
+        failures.append("theme: classic early badge must return 0")
+    margin = WIDTH >> 4
+    y0 = HEIGHT - (HEIGHT >> 3)
+    if emu.px(margin + 4, y0 + 40) != C_BAND_C:
+        failures.append(f"theme: classic badge body {emu.px(margin + 4, y0 + 40):#x}"
+                        f" != {C_BAND_C:#x}")
+    emu.set_ui(sel=0, drawn=0, flags=0)
+
     if failures:
         for f in failures:
             print(f"[FAIL] {f}")
@@ -878,7 +932,10 @@ def main() -> int:
         "[PASS] fbui_xaga boot ticket: EVT6 fail-closed POLICY ticket "
         "increment + saturation"
     )
-    print("RESULT: PASS (fbui_xaga 4 suites)")
+    print(
+        "[PASS] fbui_xaga themes: FLAG_UI_CLASSIC switches palette (menu + badge)"
+    )
+    print("RESULT: PASS (fbui_xaga 5 suites)")
     return 0
 
 

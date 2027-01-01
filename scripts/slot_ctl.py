@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import os
 import subprocess
 import sys
 import tempfile
@@ -259,15 +260,64 @@ def _apply_bit(flags: int, bit: int, choice: str | None) -> int:
     return flags & ~bit
 
 
+def _read_policy_via_fetch(
+    serial: str,
+    work_slot: str,
+    fastboot: Path,
+    stage_dir: str | Path | None = None,
+) -> bytes | None:
+    """Read the POLICY page with the *standard* `fastboot fetch <slot>`.
+
+    Portable fallback for devices without the Z8-private pull tool: fetch the
+    whole work slot (8 MiB, ~1.5 s) and slice POLICY out of it.  Needs the
+    device's `fetch:` handler (LK-Forge mirror) and, for a Windows fastboot.exe
+    on WSL, a drvfs staging directory (same rule as `fastboot stage`).
+    """
+    sdir, _err = stage_dir_for(fastboot, stage_dir)
+    if sdir is None:
+        return None
+    tmp = Path(sdir) / f"slotctl_{serial}_{os.getpid()}.img"
+    cmd = [str(fastboot), "-s", serial, "fetch", work_slot,
+           host_path_for_exe(tmp)]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    try:
+        if proc.returncode != 0 or not tmp.is_file():
+            return None
+        blob = tmp.read_bytes()
+        if len(blob) < POLICY_DEFAULT_OFF + POLICY_SIZE:
+            return None
+        return blob[POLICY_DEFAULT_OFF:POLICY_DEFAULT_OFF + POLICY_SIZE]
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def read_current_policy(
     serial: str,
     fetch_tool: Path,
     work_slot: str,
     *,
     fastboot: Path | None = None,
+    stage_dir: str | Path | None = None,
 ) -> tuple[dict | None, str]:
     """Read the live 32 B POLICY page. Returns (decoded_or_none, error)."""
     if not fetch_tool.is_file():
+        if fastboot is not None:
+            raw = _read_policy_via_fetch(serial, work_slot, fastboot, stage_dir)
+            if raw is not None:
+                return decode_policy(raw), ""
+            return None, (
+                f"neither the private fetch tool ({fetch_tool}) nor the standard "
+                f"`fastboot fetch {work_slot}` could read POLICY"
+            )
         return None, f"fetch tool not found: {fetch_tool}"
     bound = fetch_bound_serial(fetch_tool)
     if not bound:
@@ -497,7 +547,10 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "policy":
         current = None
         if a.enable and not a.fresh:
-            current, err = read_current_policy(a.serial, Path(a.fetch_tool), work_slot, fastboot=fb)
+            current, err = read_current_policy(
+                a.serial, Path(a.fetch_tool), work_slot, fastboot=fb,
+                stage_dir=a.stage_dir,
+            )
             if err:
                 print(f"ERROR: {err}")
                 print("Refuse to rewrite POLICY without a current-page read. Re-run with --fresh to start from defaults.")

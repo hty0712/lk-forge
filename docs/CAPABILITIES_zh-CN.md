@@ -29,7 +29,7 @@
 | **L3** | **Classic ABL 经典菜单** | 纯 ASCII 高对比度菜单 + Boot Config 实时开关表，零外部资源依赖 | 帧缓冲地址 + 分辨率/步幅 + `mt_disp_update` + 音量/电源键 | 可选（无外部资源时首选） | 已验证 | 已验证 | `slot_c/include/abl_fbui.h` |
 | **L3** | **Deep Space Aurora 现代主题** | 暗色极光卡片界面、AMBA v2 矢量字形与图标资产包、主题内实时切换 | L3 基础显示 + 资产包存放分区/偏移（如 `lk2` 或尾部资产区） | 可选（缺资产包自动回退 Classic ABL） | 已验证 | 已验证 | `slot_c/include/ambient_fbui.h` |
 | **L3** | **60 FPS 局部微动画与 Push/Pop 翻页** | 焦点胶囊滑移、弹窗缩放与蓝↔琥珀渐变、iOS 开关滑动、页面水平 Push/Pop | L3 显示 + `current_time()` 毫秒时钟 + 局部 `disp_update` | 可选（时钟冻结或 OOM 时自动降级直绘） | `slot_c` 已验证 | 已验证 | `slot_c/include/ambient_fbui.h` |
-| **L3** | **60 秒 AMOLED 防烧屏（AOD）** | 空闲 50 秒提示、60 秒后切超低亮漂移时钟屏保，按键或 USB 活动即时唤醒 | `current_time()` 毫秒时钟 + `POLICY_FLAG_AOD_DISABLE` 开关 | 可选（LCD 屏幕或关闭开关位即可禁用） | `slot_c` 已验证 | 已验证 | `slot_c/include/ambient_fbui.h` |
+| **L3** | **60 秒 AMOLED 防烧屏（AOD）** | 空闲 50 秒提示、60 秒后切超低亮漂移时钟屏保，按键或 USB 活动即时唤醒 | `current_time()` 毫秒时钟 + `POLICY_FLAG_AOD_DISABLE` 开关 | 可选（LCD 屏幕或关闭开关位即可禁用；xaga 为 LCD → 不适用） | `slot_c` 已验证 | 已验证 | `slot_c/include/ambient_fbui.h` |
 | **L3** | **主题底部 USB / 刷机状态栏（`EVT_USB_STATUS`）** | 屏蔽原厂 `video_printf` 刷屏花字，底部 4 状态进度条实时显示下载/刷写/擦除/拦截 | 镜区在 `download`/`flash`/`erase` 回调 `EVT_USB_STATUS (8)` | 可选（不接事件 8 则静默不显示） | 已验证 | 已验证 | `slot_c/include/lk_l1_api.h` |
 
 > [!NOTE]
