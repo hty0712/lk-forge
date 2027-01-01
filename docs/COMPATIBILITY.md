@@ -96,8 +96,10 @@ listed should be treated as unported):
 > the box and smeared eight copies of it across the menu -- visible on device, dropped). An invalid
 > index or a missing clock falls back to one repaint.
 > The slide is covered by per-frame pixel probes in `verify/emu_fbui_xaga.py` (three negative
-> controls red), and the slot module is installed with `oem stg1` and read back byte-identical
-> through `fastboot fetch lk_a`. The `slot_c/` ARM64 slot is 58008 B (SLTX 58040 B, under the
+> controls red) and was confirmed by hand on the device: the box slides, the labels stay put and
+> nothing ghosts (the first version dragged the white label along and read as text ghosting on
+> device). The slot module is installed with `oem stg1` and read back byte-identical through
+> `fastboot fetch lk_a`. The `slot_c/` ARM64 slot is 58008 B (SLTX 58040 B, under the
 > 64 KiB cap) and its 26-entry `L1ApiTable` matches xaga slot-for-slot, so it is a viable route for
 > the Aurora asset pack / animations later; three adapters are still missing: `api->key_pressed` is
 > `detect_key(key_index)` on xaga (a key *code* on Z8/Y7s), `video_ctx`/`pwr_seq_ptr` are NULL and
