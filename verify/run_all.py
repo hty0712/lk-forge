@@ -47,6 +47,7 @@ CHECKS = [
     ("EMU_FBBOOT_AVB", [sys.executable, str(ROOT / "verify" / "emu_fbboot_avb.py")]),
     ("EMU_WRITE_GUARD", [sys.executable, str(ROOT / "verify" / "emu_write_guard.py")]),
     ("EMU_ARM32_Y7S", [sys.executable, str(ROOT / "verify" / "emu_arm32_y7s.py")]),
+    ("EMU_FBUI_XAGA", [sys.executable, str(ROOT / "verify" / "emu_fbui_xaga.py")]),
     ("LK32_CTL_TEST", [sys.executable, str(ROOT / "scripts" / "lk32_ctl.py"), "--self-test"]),
 ]
 
@@ -80,6 +81,27 @@ def _find_local_stock_img() -> Path | None:
     return None
 
 
+def _find_xaga_stock_img() -> Path | None:
+    """Locate the local xaga (MT6895) stock LK image for verify/emu_xaga.py."""
+    keys = ("LK_FORGE_XAGA_IMG", "LK_XAGA_IMG")
+    for k in keys:
+        env_p = os.environ.get(k)
+        if env_p and Path(env_p).is_file():
+            return Path(env_p)
+    env_file = ROOT / ".env.local"
+    if env_file.is_file():
+        for raw in env_file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() in keys:
+                p = Path(v.strip().strip('"').strip("'"))
+                if p.is_file():
+                    return p
+    return None
+
+
 def _run_cmd(cmd: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
     p = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     for line in (p.stdout or "").splitlines():
@@ -94,9 +116,9 @@ def main() -> int:
     _harden_streams()
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
-    total_steps = len(CHECKS) + 1
+    total_steps = len(CHECKS) + 2
     print("=" * 72)
-    print(f"lk-forge integrity gate: run_all.py ({len(CHECKS)} mandatory + 1 stock-conditional)")
+    print(f"lk-forge integrity gate: run_all.py ({len(CHECKS)} mandatory + 2 stock-conditional)")
     print(f"root: {ROOT}")
     print("=" * 72)
 
@@ -144,6 +166,22 @@ def main() -> int:
                 print(f"  => exit={pe.returncode} {status}")
                 if pe.returncode != 0:
                     failed.append("EMU_V24")
+
+    # Optional stock-backed xaga check: mirror patches + fbui slot module emulation
+    print(f"\n[{total_steps}/{total_steps}] EMU_XAGA (xaga mirror hooks + slot module)")
+    xaga_img = _find_xaga_stock_img()
+    if xaga_img is None:
+        print("  SKIP (no local xaga stock image configured via LK_FORGE_XAGA_IMG / .env.local)")
+        skipped.append("EMU_XAGA")
+    else:
+        px = _run_cmd(
+            [sys.executable, str(ROOT / "verify" / "emu_xaga.py"), "--img", str(xaga_img)],
+            env,
+        )
+        status = "PASS" if px.returncode == 0 else "FAIL"
+        print(f"  => exit={px.returncode} {status}")
+        if px.returncode != 0:
+            failed.append("EMU_XAGA")
 
     print("\n" + "=" * 72)
     ran = total_steps - len(skipped)
