@@ -31,6 +31,9 @@ What this module emits (mirror = 镜区, zero business logic):
   7. L1 remote control @ bin 0xA00 (`oem stg1 remote 0x<hex>`, strict parse) ->
      EVT_REMOTE_CMD (7); the mirror also publishes `partition-size:expdb` so the
      standard `fastboot fetch expdb` works (LK's partition table omits expdb).
+  8. L1 panic takeover @ bin 0xC00 (hooks `bl platform_halt` at the tail of
+     `_panic`, bin 0x685E8): write the NONRST2 bootloader mark and reset instead
+     of spinning forever without a watchdog.
 
 Stage B1 intentionally does NOT wire the logo / tick (fastboot menu) entries, the
 `oem stg1` hot-update command, `fetch:` readback or RAM `fastboot boot`: those need
@@ -67,6 +70,11 @@ BIN_FBGATE = 0x00800             # 0x800..0xF00: L0 forced-fastboot gate
 FBGATE_MAX = 0x00F00 - BIN_FBGATE
 BIN_REMOTE = 0x00A00             # 0xA00..0xF00: `oem stg1 remote <hex>` -> EVT_REMOTE_CMD
 REMOTE_MAX = 0x00F00 - BIN_REMOTE
+BIN_PANIC_TRAP = 0x00C00         # 0xC00..0xF00: L1 panic takeover -> diag fastboot
+PANIC_TRAP_MAX = 0x00F00 - BIN_PANIC_TRAP
+MTK_WDT_NONRST2_BOOT_BOOTLOADER = 3   # wdt.h: fastboot_check() looks for exactly this
+HALT_ACTION_REBOOT = 1           # include/platform.h
+HALT_REASON_SW_RESET = 7
 BIN_DEBUG_WRITE = 0x84800        # __debug_stdio_write(fp, buf, len): print callbacks (log_store->expdb) + dputc
 BIN_DPUTC = 0x8691C              # 0x8691C..0x86B00 (484 B max): dputc + banner dispatch
 DPUTC_MAX = 0x86B00 - BIN_DPUTC
@@ -118,6 +126,8 @@ BIN_MENU_UPD2_CALL = 0x0B4E0     # boot_menu_select: bl update_menu(sel) after k
 BIN_MENU_UPD3_CALL = 0x0B544     # boot_menu_select: bl update_menu(0) on wrap-around
 BIN_DETECT_KEY = 0x21720         # detect_key(enum key_index)
 BIN_GET_BOOT_MODE_CALL = 0x0C9D8 # mt_boot_init: bl get_boot_mode (decision input)
+BIN_PANIC_HALT_CALL = 0x685E8    # _panic tail: bl platform_halt(HALT, SW_PANIC)
+BIN_PANIC_HALT_ORIG = 0x1D040    # == BIN_MTK_HALT
 BIN_GET_BOOT_MODE = 0x0AEE0      # get_boot_mode(void) -> g_boot_mode byte
 BIN_G_BOOT_MODE = 0x0F325C       # g_boot_mode (1 B, .bss)
 BIN_ORANGE_WDT_CALL = 0x51730    # Orange-State boot warning: bl wdt kick, just before the 5 s delay
@@ -1117,6 +1127,55 @@ s_usage:  .asciz "LKF: stg1 remote 0x<hex>"
     return blob
 
 
+def build_panic_trap() -> bytes:
+    """Assemble the L1 panic takeover at bin@BIN_PANIC_TRAP.
+
+    `_panic()` ends with `bl platform_halt(HALT_ACTION_HALT, HALT_REASON_SW_PANIC)`
+    (bin 0x685E8 -> 0x1D040).  MTK's platform_halt then does
+    "HALT: spinning forever..." with interrupts disabled -- and since
+    `mt_boot_entry()` calls `mtk_wdt_config(0)` before `boot_linux_from_storage()`,
+    a panic anywhere in the Linux-boot phase spins forever with NO watchdog: the
+    phone is dead until a 10 s power-key reset, with no way to learn why.
+
+    The trap replaces that call and instead
+
+      1. marks the next boot `MTK_WDT_NONRST2_BOOT_BOOTLOADER` (a plain TOPRGU
+         register write, no locks) -- exactly what stock `fastboot_check()` looks
+         for, so the next boot goes straight to fastboot (a non-zero boot mode
+         passes the L0 gate untouched);
+      2. resets the SoC with `platform_halt(HALT_ACTION_REBOOT, HALT_REASON_SW_RESET)`.
+         Going through platform_halt (rather than a raw `wdt_swrst` write) is the
+         point: its callback chain is what flushes the LK ring log into expdb
+         (logstore shutdown/sync callbacks) and records the reboot reason, so the
+         `panic (caller ...)` line that `_panic` already printed survives for
+         `diag_expdb.py`.
+
+    Deliberately no extra log line of its own: dprintf/`__debug_stdio_write` in a
+    panic context could deadlock on a lock the panicking code still holds, and
+    `_panic` has already logged the reason.  If platform_halt ever returns, the
+    trap spins instead of falling back into the caller.
+    """
+    src = f"""
+panic_trap:                            // w0 = HALT action, w1 = reason (ignored)
+    stp x29, x30, [sp, #-0x20]!
+    mov x29, sp
+    mov w0, #{MTK_WDT_NONRST2_BOOT_BOOTLOADER}
+    bl #{ALIAS + BIN_SET_NONRST2}      // next boot: fastboot_check() == true
+    mov w0, #{HALT_ACTION_REBOOT}
+    mov w1, #{HALT_REASON_SW_RESET}
+    bl #{ALIAS + BIN_MTK_HALT}         // flushes log_store to expdb, then resets
+panic_spin:
+    b panic_spin
+"""
+    enc, _ = _KS.asm(src, addr=ALIAS + BIN_PANIC_TRAP)
+    if enc is None:
+        raise RuntimeError("failed to assemble panic_trap")
+    blob = bytes(enc)
+    if len(blob) > PANIC_TRAP_MAX:
+        raise ValueError(f"panic_trap {len(blob)} B > {PANIC_TRAP_MAX} B")
+    return blob
+
+
 def build_menu_hooks(slot_dispatch_bin: int) -> bytes:
     """Assemble the boot-menu logo/tick hooks at bin@BIN_MENU.
 
@@ -1800,6 +1859,17 @@ def emit_all_xaga_patches(
         "write": menu_blob.hex(),
     }
     fbboot_blob = build_fbboot_hook(slot_dispatch_bin, BIN_FBOOT)
+    panic_blob = build_panic_trap()
+    out["panic_trap_0xC00"] = {
+        "body_off": BIN_PANIC_TRAP,
+        "expect": bytes(len(panic_blob)).hex(),
+        "write": panic_blob.hex(),
+    }
+    out["panic_trap_hook"] = {
+        "body_off": BIN_PANIC_HALT_CALL,
+        "expect": _enc_bl(BIN_PANIC_HALT_CALL, BIN_PANIC_HALT_ORIG).hex(),
+        "write": _enc_bl(BIN_PANIC_HALT_CALL, BIN_PANIC_TRAP).hex(),
+    }
     remote_blob = build_remote_cmd(slot_dispatch_bin)
     out["remote_cmd_0xA00"] = {
         "body_off": BIN_REMOTE,

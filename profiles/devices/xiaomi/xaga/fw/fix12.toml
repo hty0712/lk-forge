@@ -555,6 +555,22 @@ expect_bytes = "0000000000000000000000000000000000000000000000000000000000000000
 write_bytes  = "fd7bbea9f30b00f9f303002ae003132a4300805262130294a0000035e003132af30b40f9fd7bc2a866250014e003132af30b40f9fd7bc2a8c0035fd6fd7bbea9f30b00f9f303002ae003132a6300805253130294c0feff35e003132af30b40f9fd7bc2a857250014fd7bbea9f30b00f9f303002a600218326300805248130294e003132aa77e0094f30b40f9fd7bc2a8c0035fd6"
 
 [[patch]]
+name         = "panic_trap_0xC00"
+container    = "lk"
+body_off     = 0xC00
+file         = 0x164EC0
+expect_bytes = "0000000000000000000000000000000000000000000000000000000000000000"
+write_bytes  = "fd7bbea9fd030091600080521de3009420008052e10080520a71009400000014"
+
+[[patch]]
+name         = "panic_trap_hook"
+container    = "lk"
+body_off     = 0x685E8
+file         = 0x1CC8A8
+expect_bytes = "96d2fe97"
+write_bytes  = "8661fe97"
+
+[[patch]]
 name         = "remote_cmd_0xA00"
 container    = "lk"
 body_off     = 0xA00

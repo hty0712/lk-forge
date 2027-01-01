@@ -77,10 +77,14 @@ BootROM -> Preloader (BL2) -> Little Kernel (LK) -> Linux / Fastboot
 | 机型 | 平台 / LK | Profile | 已验证能力 |
 |---|---|---|---|
 | **iQOO Z8** | MT6896 · ARM64 LK2 · A/B | `profiles/devices/vivo/iqoo-z8/fw/os5-v24.toml` | L0–L3 全套：写守卫、`oem stg1` + SLTX、`fetch:` 回读、Classic ABL / Deep Space Aurora 槽区、RAM `fastboot boot`、`.efi` UEFI 交棒 |
-| **小米 xaga**（Redmi Note 11T Pro） | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | 写守卫 + `expdb` 日志、**L0 强制 fastboot 门**（`mt_boot_init` 的 `get_boot_mode()` 决策点，fail-closed）、`oem stg1` + SLTX、`oem stg1 remote` 遥控诊断（PING / STATUS / UI_STATE / `expdb` 64 B 分页）、开机菜单 `fbui_xaga` 槽区（含 early/警示屏角标）、`fetch:` 回读、RAM `fastboot boot`（走 `AvbOps->get_preloaded_partition`）；**无 UEFI 栈，不支持 `.efi` 交棒** |
+| **小米 xaga**（Redmi Note 11T Pro） | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | 写守卫 + `expdb` 日志、**L0 强制 fastboot 门**（`mt_boot_init` 的 `get_boot_mode()` 决策点，fail-closed）、`oem stg1` + SLTX、`oem stg1 remote` 遥控诊断（PING / STATUS / UI_STATE / `expdb` 64 B 分页）、**panic 接管**（`_panic` → 打 fastboot 标记 + 软复位，不再空转等看门狗；现场留在 expdb）、开机菜单 `fbui_xaga` 槽区（含 early/警示屏角标）、`fetch:` 回读、RAM `fastboot boot`（走 `AvbOps->get_preloaded_partition`）；**无 UEFI 栈，不支持 `.efi` 交棒** |
 
 > xaga 的原厂 LK 走 `mt_boot → boot_linux_fdt`，镜像里没有 UEFI 加载器；它的 RAM
 > `fastboot boot` 也不需要合成 AVB 尾（机器处于 Orange-State 启动态时校验错误已被容忍）。
+> xaga 的 panic 接管挂在 `_panic()` 末尾那次 `bl platform_halt(HALT, SW_PANIC)`：改成写
+> `NONRST2_BOOT_BOOTLOADER` 标记再 `platform_halt(REBOOT, SW_RESET)` —— 原厂在 `mt_boot_entry()`
+> 调过 `mtk_wdt_config(0)` 后 panic 会关中断空转、没有看门狗，机器只能长按电源恢复；接管后立刻复位
+> 且下次开机就是诊断 fastboot，`platform_halt` 的回调链顺手把 ring 落进 expdb 保住 panic 现场。
 > xaga 的强制 fastboot 门挂在 `mt_boot_init` 里 `bl get_boot_mode` 的调用点：异常复位
 > （`platform_get_boot_reason()` 3/9/10/33，或 4 且 `exp_type`/`wdt_status` 非零）直接落
 > fastboot；否则只有 `POLICY` 里 `boot_ticket > 0` 或置了 `FLAG_AUTO_BOOT`(bit1) 才放行去

@@ -198,6 +198,17 @@ def pull_expdb_fetch(
         shutil.move(str(tmp), str(out_path))
 
 
+EXPdb_RING_WINDOW = 0x200000       # MTK log_store ring: 2 MiB window per partition
+
+
+def _has_ring_header(raw: bytes) -> bool:
+    """True when `raw` ends with an MTK `log_emmc_header` (sig 0x785690EF)."""
+    if len(raw) < RING_HDR_SIZE * 2:
+        return False
+    sig = struct.unpack_from("<I", raw, len(raw) - RING_HDR_SIZE)[0]
+    return sig == LOG_EMMC_SIG
+
+
 def parse_ring_header(raw: bytes) -> dict | None:
     """Detect MTK `log_emmc_header` (sig=0x785690EF) in the trailing 4 KiB of the 2 MiB expdb ring."""
     if len(raw) < RING_HDR_SIZE * 2 or (len(raw) % RING_HDR_SIZE) != 0:
@@ -564,6 +575,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
+    # A full-partition dump (e.g. xaga's 128 MiB `expdb` pulled with the standard
+    # `fastboot fetch`) carries the active MTK log ring as its trailing 2 MiB,
+    # with `log_emmc_header` in the last 4 KiB.  Slice to that window so the
+    # wrap-around maths is the same one the 2 MiB-window devices use.
+    if len(raw) > EXPdb_RING_WINDOW and _has_ring_header(raw):
+        print(f"[Ring] full-partition dump ({len(raw)} B): analysing the trailing "
+              f"2 MiB window @0x{len(raw) - EXPdb_RING_WINDOW:X}")
+        raw = raw[len(raw) - EXPdb_RING_WINDOW:]
     return analyze_expdb(raw)
 
 

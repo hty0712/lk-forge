@@ -84,10 +84,13 @@ REMOTE_CMD_PING = 1
 REMOTE_CMD_STATUS = 3
 REMOTE_CMD_UI_STATE = 4
 REMOTE_CMD_EXPDB_BASE = 0x100
-EXPDB_RING_OFF = 0x0                 # measured on device: `log_emmc_header`
-                                     # (sig 0x785690EF) sits at 0x7FFF000, i.e.
-                                     # the ring spans the whole 128 MiB partition
-EXPDB_RING_SIZE = 0x7FFF000
+# Measured on device: the active ring is the trailing 2 MiB of the 128 MiB
+# `expdb` partition -- `log_emmc_header` (sig 0x785690EF) sits in its last 4 KiB
+# at 0x7FFF000, and every log write lands inside [0x7E00000, 0x8000000).  Same
+# geometry as the Z8/Y7s modules (window = partition_size - 2 MiB), so the host
+# `expdb:<page>` contract is identical across devices.
+EXPDB_RING_OFF = 0x7E00000
+EXPDB_RING_SIZE = 0x200000
 EXPDB_PAGE_SIZE = 64
 EXPDB_MAX_PAGES = EXPDB_RING_SIZE // EXPDB_PAGE_SIZE
 ARENA_RO_SIZE = 0x200000
@@ -792,9 +795,9 @@ def _emit_remote() -> str:
       * >= 0x100 -> page index = cmd - 0x100, bounded by EXPDB_MAX_PAGES; read 64
         bytes of the `expdb` ring, map every byte outside 32..126 to '.', emit
         the line through info().
-    Anything else declines (return 0).  xaga's `expdb` ring starts at offset 0
-    and ends at the trailing 4 KiB `log_emmc_header` (0x7FFF000 on a 128 MiB
-    partition, measured on device).
+    Anything else declines (return 0).  xaga's `expdb` ring is the trailing
+    2 MiB window of a 128 MiB partition (base 0x7E00000, `log_emmc_header` in the
+    last 4 KiB at 0x7FFF000, measured on device).
     """
     return f"""
 xg_remote:

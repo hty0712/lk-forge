@@ -78,11 +78,17 @@ listed should be treated as unported):
 | Device | Platform / LK | Profile | Verified capabilities |
 |---|---|---|---|
 | **iQOO Z8** | MT6896 · ARM64 LK2 · A/B | `profiles/devices/vivo/iqoo-z8/fw/os5-v24.toml` | Full L0-L3: write guard, `oem stg1` + SLTX, `fetch:` readback, Classic ABL / Deep Space Aurora slot UI, RAM `fastboot boot`, `.efi` UEFI handoff |
-| **Xiaomi xaga** (Redmi Note 11T Pro) | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | Write guard + `expdb` logging, `oem stg1` + SLTX, `oem stg1 remote` diagnostics (PING / STATUS / UI_STATE / 64 B `expdb` paging), `fbui_xaga` boot-menu slot module (early/warning-screen badge), `fetch:` readback, RAM `fastboot boot` (via `AvbOps->get_preloaded_partition`); **no UEFI stack, so no `.efi` handoff** |
+| **Xiaomi xaga** (Redmi Note 11T Pro) | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | Write guard + `expdb` logging, `oem stg1` + SLTX, `oem stg1 remote` diagnostics (PING / STATUS / UI_STATE / 64 B `expdb` paging), **panic takeover** (`_panic` marks the next boot for fastboot and resets instead of spinning, keeping the crash context in `expdb`), `fbui_xaga` boot-menu slot module (early/warning-screen badge), `fetch:` readback, RAM `fastboot boot` (via `AvbOps->get_preloaded_partition`); **no UEFI stack, so no `.efi` handoff** |
 
 > xaga's stock LK boots through `mt_boot -> boot_linux_fdt` and ships no UEFI
 > loader; its RAM `fastboot boot` also needs no AVB footer synthesis, because
 > verification errors are already tolerated in the Orange-State boot state.
+> xaga's panic takeover replaces the `bl platform_halt(HALT, SW_PANIC)` at the tail of `_panic()`:
+> the trap writes the `NONRST2_BOOT_BOOTLOADER` mark and calls
+> `platform_halt(REBOOT, SW_RESET)`. Stock panics after `mt_boot_entry()`'s `mtk_wdt_config(0)`
+> spin forever with interrupts disabled and no watchdog (only a 10 s power-key reset recovers);
+> with the trap the phone resets at once, the next boot lands in diagnostic fastboot, and
+> platform_halt's callback chain flushes the ring log so the panic line survives in `expdb`.
 > xaga's forced-fastboot gate hooks the `bl get_boot_mode` call inside `mt_boot_init`: an
 > abnormal reset (`platform_get_boot_reason()` 3/9/10/33, or 4 with a non-zero
 > `exp_type`/`wdt_status`) goes straight to fastboot; otherwise only a `POLICY` with

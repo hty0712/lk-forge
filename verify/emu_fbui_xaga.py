@@ -122,9 +122,14 @@ assert _XAGA_SYMS["fb_boot_stage_max"].get("addr") == FB_STAGE_MAX, (
 assert _XAGA_SYMS["expdb_part_size"].get("addr") == MX.EXPDB_PART_SIZE, (
     f"profile expdb_part_size != {MX.EXPDB_PART_SIZE:#x}"
 )
-# the expdb ring must fit inside the published partition size (4 KiB header)
-assert EXPDB_RING_OFF + EXPDB_RING_SIZE <= MX.EXPDB_PART_SIZE, (
-    f"expdb ring {EXPDB_RING_OFF + EXPDB_RING_SIZE:#x} exceeds partition"
+# the expdb ring window is the trailing 2 MiB of the partition, with the 4 KiB
+# `log_emmc_header` in its last page (measured on device)
+assert EXPDB_RING_OFF + EXPDB_RING_SIZE == MX.EXPDB_PART_SIZE, (
+    f"expdb window {EXPDB_RING_OFF + EXPDB_RING_SIZE:#x} != partition "
+    f"{MX.EXPDB_PART_SIZE:#x}"
+)
+assert EXPDB_RING_SIZE == 0x200000 and EXPDB_MAX_PAGES == 32768, (
+    f"expdb geometry {EXPDB_RING_SIZE:#x}/{EXPDB_MAX_PAGES} != 2 MiB window"
 )
 
 LABELS = (

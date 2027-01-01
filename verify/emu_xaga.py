@@ -15,6 +15,8 @@ Runs three self-contained suites against a local xaga base image (never a device
                       get_boot_mode() call: mode passthrough, crash catch,
                       POLICY ticket / AUTO_BOOT channels, fail-closed paths.
   J. remote cmd    -- `oem stg1 remote 0x<hex>`: strict parse + EVT_REMOTE_CMD.
+  K. panic takeover-- `_panic`'s platform_halt(HALT) call -> log marker + NONRST2
+                      fastboot mark + SW reset (no more watchdog-less spin).
 
 Usage:
     python verify/emu_xaga.py --img /path/to/lk-fix12-verified.img
@@ -1351,6 +1353,65 @@ def suite_remote(payload: bytes) -> list[str]:
     return failures
 
 
+# ----------------------------------------------------- suite K: panic takeover
+def suite_panic(payload: bytes) -> list[str]:
+    """L1 panic takeover: `_panic` -> marker + NONRST2 fastboot + SW reset."""
+    failures: list[str] = []
+    log: list[tuple] = []
+
+    # static: the hooked call site inside `_panic` must point at our trap, and
+    # the trap must not overlap the remote blob that sits before it.
+    want = MX._enc_bl(MX.BIN_PANIC_HALT_CALL, MX.BIN_PANIC_TRAP).hex()
+    got = payload[MX.BIN_PANIC_HALT_CALL:MX.BIN_PANIC_HALT_CALL + 4].hex()
+    if got != want:
+        failures.append(f"panic: call site 0x{MX.BIN_PANIC_HALT_CALL:X} is {got}, "
+                        f"want {want}")
+    if MX.BIN_REMOTE + 0x200 > MX.BIN_PANIC_TRAP:
+        failures.append("panic: trap overlaps the remote blob")
+
+    uc = _new_uc(payload)
+
+    def hook(u, address, size, _ud):
+        if address == ALIAS + MX.BIN_DEBUG_WRITE:
+            buf = u.reg_read(UC_ARM64_REG_X1)
+            ln = u.reg_read(UC_ARM64_REG_X2)
+            log.append(("dbg", u.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF,
+                        bytes(u.mem_read(buf, ln)).decode()))
+            u.reg_write(UC_ARM64_REG_X0, ln)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_SET_NONRST2:
+            log.append(("nonrst2", u.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF))
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_MTK_HALT:
+            log.append(("halt", u.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF,
+                        u.reg_read(UC_ARM64_REG_X1) & 0xFFFFFFFF))
+            u.emu_stop()                      # a real platform_halt never returns
+
+    uc.hook_add(UC_HOOK_CODE, hook)
+
+    uc.reg_write(UC_ARM64_REG_X0, 0)          # HALT_ACTION_HALT (as _panic set it)
+    uc.reg_write(UC_ARM64_REG_X1, 9)          # HALT_REASON_SW_PANIC
+    uc.reg_write(UC_ARM64_REG_SP, STACK - 0x100)
+    uc.reg_write(UC_ARM64_REG_LR, STACK - 0x1000)
+    uc.emu_start(ALIAS + MX.BIN_PANIC_TRAP, STACK - 0x1000, count=4000)
+
+    want_log = [
+        ("nonrst2", MX.MTK_WDT_NONRST2_BOOT_BOOTLOADER),
+        ("halt", MX.HALT_ACTION_REBOOT, MX.HALT_REASON_SW_RESET),
+    ]
+    if log != want_log:
+        failures.append(f"panic: takeover sequence -> {log}")
+
+    # the trap must be lock-free: no printf / __debug_stdio_write call, because a
+    # panic can interrupt code holding that lock
+    if any(e[0] == "dbg" for e in log):
+        failures.append("panic: trap must not log from a panic context")
+
+    print(f"[{'PASS' if not failures else 'FAIL'}] suite K: panic takeover "
+          f"(2 cases)")
+    return failures
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="xaga mirror offline emulation checks")
     ap.add_argument("--img", default=os.environ.get("LK_FORGE_XAGA_IMG", ""),
@@ -1364,14 +1425,16 @@ def main(argv: list[str] | None = None) -> int:
                 + suite_events(payload) + suite_stg1(payload)
                 + suite_menu(payload) + suite_banner(payload)
                 + suite_fetch(payload) + suite_fbboot(payload)
-                + suite_fbgate(payload) + suite_remote(payload))
+                + suite_fbgate(payload) + suite_remote(payload)
+                + suite_panic(payload))
     if failures:
         for f in failures:
             print("  FAIL:", f)
         print(f"RESULT: FAIL ({len(failures)} issue(s))")
         return 1
     print("RESULT: PASS (xaga mirror: guard 10 + loader 4 + events 7 + stg1 8 "
-          "+ menu 7 + banner 3 + fetch 17 + boot 4 + gate 27 + remote 19)")
+          "+ menu 7 + banner 3 + fetch 17 + boot 4 + gate 27 + remote 19 "
+          "+ panic 2)")
     return 0
 
 
