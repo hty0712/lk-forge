@@ -275,3 +275,71 @@ def env_with_fastboot(fb: Path | None) -> dict[str, str]:
             env["PATH"] = fb_dir + (os.pathsep + cur_path if cur_path else "")
         env["LK_FORGE_FASTBOOT"] = str(fb)
     return env
+
+
+# ---------------------------------------------------------------------------
+# Host-visible staging paths (WSL driving a Windows fastboot.exe)
+# ---------------------------------------------------------------------------
+_WSL_DRVFS_RE = re.compile(r"^/mnt/([A-Za-z])/(.*)$")
+
+
+def is_windows_exe(path: Path) -> bool:
+    """True when `path` names a Windows executable (fastboot.exe etc.)."""
+    return path.name.lower().endswith(".exe")
+
+
+def host_path_for_exe(path: Path) -> str:
+    """Render `path` the way a Windows client binary can open it.
+
+    WSL only exposes `/mnt/<drive>/...` to Windows binaries, passed as
+    `<DRIVE>:\\rest`.  Every other path is returned unchanged (native hosts, or
+    WSL binaries that understand POSIX paths).
+    """
+    m = _WSL_DRVFS_RE.match(str(path))
+    if m:
+        return f"{m.group(1).upper()}:\\" + m.group(2).replace("/", "\\")
+    return str(path)
+
+
+def fastboot_exe_needs_host_path(fb: Path) -> bool:
+    """True when the fastboot binary is a Windows exe driven from a POSIX host."""
+    if not is_windows_exe(fb):
+        return False
+    return os.name != "nt"
+
+
+def stage_dir_for(fb: Path, explicit: str | Path | None = None) -> tuple[Path | None, str]:
+    """Pick the directory a `fastboot stage` payload may be written to.
+
+    `fastboot stage <file>` makes the *fastboot binary itself* open the file, so
+    when that binary is a Windows exe on WSL the payload must live under a
+    drvfs mount.  Order: `--stage-dir` -> `LK_FORGE_STAGE_DIR` -> temp dir (only
+    accepted when the fastboot binary can see it).  Fail-closed with an
+    actionable message instead of a bare "cannot load" from fastboot.
+    """
+    import tempfile
+
+    raw = explicit if explicit is not None else os.environ.get("LK_FORGE_STAGE_DIR", "")
+    if raw:
+        cand = resolve_path(raw)
+    elif fastboot_exe_needs_host_path(fb):
+        # /mnt/<drive> is the only thing a Windows binary can open: try the
+        # platform temp dir first, then the repo's drvfs siblings are NOT
+        # guessed -- the caller must opt in.
+        cand = Path(tempfile.gettempdir())
+    else:
+        cand = Path(tempfile.gettempdir())
+
+    if fastboot_exe_needs_host_path(fb) and not _WSL_DRVFS_RE.match(str(cand)):
+        return None, (
+            f"fastboot is a Windows binary ({fb}) but the staging directory "
+            f"{cand} is not visible to Windows. Pass --stage-dir <dir under "
+            "/mnt/<drive>/...> or set LK_FORGE_STAGE_DIR."
+        )
+    try:
+        cand.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return None, f"cannot create staging directory {cand}: {exc}"
+    if not os.access(cand, os.W_OK):
+        return None, f"staging directory {cand} is not writable"
+    return cand, ""

@@ -23,6 +23,7 @@ from typing import Any
 from core.fbui_pro_parts.symbols import REQUIRED_FBUI_PRO_SYMBOLS
 from core.m3_payloads import REQUIRED_SLOTRUN_SYMS, REQUIRED_SLOTWRITE_SYMS
 from core.slot_policy import SlotPolicyError, validate_pair
+from core.slot_ui import DEFAULT_BACKEND as DEFAULT_SLOT_UI_BACKEND
 
 MTK_PART_MAGIC = 0x58881688
 MTK_PART_HDR_SIZE = 0x200
@@ -1323,6 +1324,12 @@ def render_device_toml(
         "",
         "[features]",
         "write_guard = true",
+        "",
+        "# Slot-module family that owns the screen (core/slot_ui.py backend registry).",
+        "# fbui_pro  = ambient + AMBA asset + Classic ABL (needs the fbui_pro symbol set)",
+        "# fbui_xaga = device-local renderer using only the L1 API table",
+        "[slot_ui]",
+        f'backend = "{DEFAULT_SLOT_UI_BACKEND}"',
         "",
         "[device]",
         f'vendor = "{vendor}"',

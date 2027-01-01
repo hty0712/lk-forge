@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """verify/run_all.py -- lk-forge one-command offline integrity gate (UTF-8 output).
 
-Runs 13 mandatory self-contained offline checks (zero external disk dependency, zero device)
-plus 1 optional end-to-end pure-stock build + Unicorn lifecycle check (EMU_V24) when a local
-stock base image is configured via .env.local or LK_FORGE_STOCK_IMG:
+Runs 16 mandatory self-contained offline checks (zero external disk dependency, zero device)
+plus 2 stock-image-conditional checks (EMU_V24 for Z8, EMU_XAGA for xaga) when a local stock
+base image is configured via .env.local or LK_FORGE_STOCK_IMG / LK_FORGE_XAGA_IMG:
   1. CHECK_SKELETON        -- six-layer structure + core files
   2. PUBLIC_GUARD          -- zero deny-token hashes, zero non-public addr fingerprints, zero old hardcoded paths
   3. DIFF_GATE_SELFTEST    -- generic data-driven diff gate positive + negative controls
@@ -18,8 +18,11 @@ stock base image is configured via .env.local or LK_FORGE_STOCK_IMG:
   11. EMU_FBBOOT_AVB       -- fastboot boot mblock staging + AvbOps->get_preloaded_partition gate
   12. EMU_WRITE_GUARD      -- Block 3A POLICY-aware & [slot_policy]-aware fastboot write guard
   13. EMU_ARM32_Y7S        -- ARMv7 (32-bit) synthetic + clang SLTX Unicorn gate
-  14. LK32_CTL_TEST        -- ARMv7 slot control helper self-test
-  15. EMU_V24 (optional)   -- pure-stock orchestrate build + full v24 Unicorn lifecycle (SKIP in public CI)
+  14. EMU_FBUI_XAGA        -- xaga fbui boot-menu slot module (Unicorn, no image needed)
+  15. SLOT_UI_BACKEND      -- [slot_ui] backend registry contract (fbui_pro vs fbui_xaga)
+  16. LK32_CTL_TEST        -- ARMv7 slot control helper self-test
+  +1. EMU_V24 (conditional)  -- pure-stock Z8 orchestrate build + full v24 Unicorn lifecycle
+  +1. EMU_XAGA (conditional) -- xaga mirror hooks + slot module on the local stock image
 
 Exit code: 0 iff all non-skipped checks pass; 1 otherwise.
 """
@@ -48,6 +51,7 @@ CHECKS = [
     ("EMU_WRITE_GUARD", [sys.executable, str(ROOT / "verify" / "emu_write_guard.py")]),
     ("EMU_ARM32_Y7S", [sys.executable, str(ROOT / "verify" / "emu_arm32_y7s.py")]),
     ("EMU_FBUI_XAGA", [sys.executable, str(ROOT / "verify" / "emu_fbui_xaga.py")]),
+    ("SLOT_UI_BACKEND", [sys.executable, str(ROOT / "verify" / "test_slot_ui_backend.py")]),
     ("LK32_CTL_TEST", [sys.executable, str(ROOT / "scripts" / "lk32_ctl.py"), "--self-test"]),
 ]
 
@@ -133,7 +137,9 @@ def main() -> int:
             failed.append(name)
 
     # Optional stock-backed end-to-end check: build from pure stock + run verify/emu_v24.py
-    print(f"\n[{total_steps}/{total_steps}] EMU_V24 (pure-stock build + Unicorn lifecycle)")
+    v24_idx = len(CHECKS) + 1
+    xaga_idx = len(CHECKS) + 2
+    print(f"\n[{v24_idx}/{total_steps}] EMU_V24 (pure-stock build + Unicorn lifecycle)")
     stock_img = _find_local_stock_img()
     if stock_img is None:
         print("  SKIP (no local stock image configured via LK_FORGE_STOCK_IMG / .env.local)")
@@ -168,7 +174,7 @@ def main() -> int:
                     failed.append("EMU_V24")
 
     # Optional stock-backed xaga check: mirror patches + fbui slot module emulation
-    print(f"\n[{total_steps}/{total_steps}] EMU_XAGA (xaga mirror hooks + slot module)")
+    print(f"\n[{xaga_idx}/{total_steps}] EMU_XAGA (xaga mirror hooks + slot module)")
     xaga_img = _find_xaga_stock_img()
     if xaga_img is None:
         print("  SKIP (no local xaga stock image configured via LK_FORGE_XAGA_IMG / .env.local)")

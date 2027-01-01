@@ -65,7 +65,13 @@ from core.profile_loader import (
     sha256_file,
 )
 from core.slot_policy import DEFAULT_FALLBACK_SLOT, DEFAULT_WORK_SLOT, SlotPolicyError, validate_pair
-from core.slotfmt import SLTX_DEFAULT_OFF, pack_slot_module, verify_slot_package
+from core.slot_ui import (
+    SlotUiError,
+    build_artifacts as build_slot_ui_artifacts,
+    requires_fbui_symbols,
+    resolve_slot_ui_backend,
+)
+from core.slotfmt import SLTX_DEFAULT_OFF
 from scripts.check_placement import check_profile_placement, check_superset
 from scripts.scan_holes import scan_zero_holes
 
@@ -723,11 +729,19 @@ def cmd_build_verify(args: argparse.Namespace) -> int:
         else default_artifact_dir(prof_path, prof)
     )
 
+    # Slot-UI backend declared by [slot_ui] (default: fbui_pro = Z8-style).
+    try:
+        slot_ui_backend = resolve_slot_ui_backend(prof)
+    except SlotUiError as exc:
+        _out(f"ERROR: invalid [slot_ui]: {exc}")
+        return 1
+
     _out("=" * 72)
     _out(f"port_wizard build-verify: {entry.full_id}")
     _out(f"  profile  : {_rel_display(prof_path)}")
     _out(f"  extends  : " + " -> ".join(p.name for p in entry.chain))
     _out(f"  slots    : work={work_slot}, fallback={fallback_slot}  write_guard={'ON' if wg_on else 'OFF'}")
+    _out(f"  slot_ui  : {slot_ui_backend}")
     _out(f"  out_dir  : {_rel_display(out_dir)}")
     _out("=" * 72)
 
@@ -737,7 +751,9 @@ def cmd_build_verify(args: argparse.Namespace) -> int:
         prof,
         require_patches=True,
         strict_cave=args.strict_cave,
-        require_fbui_syms=not args.skip_slots,
+        require_fbui_syms=(
+            not args.skip_slots and requires_fbui_symbols(slot_ui_backend)
+        ),
     )
     for w in vrep.warnings:
         _out(f"  [WARN] {w}")
@@ -879,61 +895,22 @@ def cmd_build_verify(args: argparse.Namespace) -> int:
         ("mirror_img", mirror_out, mirror_out.stat().st_size, sha256_file(mirror_out)),
     ]
     amba_off_display = 0x720000
-    _out("\n[4/5] Build SLTX slot modules (Ambient + AMBA v2 + Classic fbui_pro)")
+    _out(f"\n[4/5] Build SLTX slot modules (backend: {slot_ui_backend})")
     if args.skip_slots:
         _out("  [SKIP] --skip-slots specified")
     else:
         try:
-            from core.fbui_ambient import (
-                AMBIENT_ASSET_MAGIC,
-                AMBIENT_ASSET_OFF,
-                build_ambient_asset_blob,
-                build_fbui_ambient_module,
-                load_device_info_from_profile,
-            )
-            from core.fbui_pro import build_fbui_pro_module
-            from core.fbui_pro_parts.symbols import FbuiProSymbols, SymbolConfigError
-
-            syms = FbuiProSymbols.from_profile(prof_path)
-            dev_info = load_device_info_from_profile(prof_path)
-            dev_model = str(dev_info["model"])
-            dev_soc = str(dev_info["soc"])
-            amba_off_display = int(dev_info["ambient_asset_off"])
-
-            amb_body = build_fbui_ambient_module(
-                work_slot=work_slot,
-                symbols=syms,
-                device_model=dev_model,
-                device_soc=dev_soc,
-                asset_off=amba_off_display,
-            )
-            amb_pkg = pack_slot_module(amb_body)
-            v_amb = verify_slot_package(amb_pkg)
-            if not v_amb["valid"]:
-                raise RuntimeError(f"fbui_ambient SLTX self-verify failed: {v_amb['reason']}")
-            amb_path = out_dir / "fbui_ambient.sltx"
-            amb_path.write_bytes(amb_pkg)
-            artifacts.append(("slot_ambient", amb_path, len(amb_pkg), _sha256_bytes(amb_pkg)))
-
-            amba_blob = build_ambient_asset_blob()
-            if len(amba_blob) < 4 or int.from_bytes(amba_blob[:4], "little") != AMBIENT_ASSET_MAGIC:
-                raise RuntimeError("AMBA asset pack missing magic header")
-            amba_path = out_dir / "ambient_assets.amba"
-            amba_path.write_bytes(amba_blob)
-            artifacts.append(("slot_amba_v2", amba_path, len(amba_blob), _sha256_bytes(amba_blob)))
-
-            pro_body = build_fbui_pro_module(work_slot=work_slot, symbols=syms)
-            pro_pkg = pack_slot_module(pro_body)
-            v_pro = verify_slot_package(pro_pkg)
-            if not v_pro["valid"]:
-                raise RuntimeError(f"fbui_pro SLTX self-verify failed: {v_pro['reason']}")
-            pro_path = out_dir / "fbui_pro.sltx"
-            pro_path.write_bytes(pro_pkg)
-            artifacts.append(("slot_classic", pro_path, len(pro_pkg), _sha256_bytes(pro_pkg)))
-
-            _out(f"  [PASS] fbui_ambient.sltx   : {len(amb_pkg)} B (body {len(amb_body)} B, SLTX valid)")
-            _out(f"  [PASS] ambient_assets.amba : {len(amba_blob)} B (AMBA v2)")
-            _out(f"  [PASS] fbui_pro.sltx       : {len(pro_pkg)} B (body {len(pro_body)} B, SLTX valid)")
+            for art in build_slot_ui_artifacts(
+                slot_ui_backend, work_slot=work_slot, prof_path=prof_path
+            ):
+                art_path = out_dir / art.filename
+                art_path.write_bytes(art.data)
+                artifacts.append(
+                    (art.role, art_path, len(art.data), _sha256_bytes(art.data))
+                )
+                _out(
+                    f"  [PASS] {art.filename:<18s}: {len(art.data)} B ({art.note})"
+                )
         except Exception as exc:
             _out(f"  [FAIL] SLTX slot module build failed: {exc}")
             return 1
@@ -986,15 +963,24 @@ def cmd_build_verify(args: argparse.Namespace) -> int:
     _out("  # 3. Cold-boot verify mirror image:")
     _out("  fastboot -s <SERIAL> reboot-bootloader")
     _out("")
-    _out("  # 4. Install SLTX slot module + AMBA v2 assets (zero mirror re-flash):")
-    _out(
-        f'  python scripts/slot_ctl.py --serial <SERIAL> --profile "{_rel_display(prof_path)}" '
-        f"install-fbui --style ambient --wait-ms 15000"
-    )
-    _out(
-        f'  #    (Classic fallback: --style pro; slot offset=0x{SLTX_DEFAULT_OFF:X}, '
-        f"AMBA offset=0x{amba_off_display:X})"
-    )
+    _out("  # 4. Install the SLTX slot module into the work slot (zero mirror re-flash):")
+    if slot_ui_backend == "fbui_xaga":
+        _out(
+            f'  python scripts/slot_ctl.py --serial <SERIAL> --profile "{_rel_display(prof_path)}" '
+            f"install-fbui --style xaga"
+        )
+        _out(
+            f"  #    (slot_ui backend=fbui_xaga; slot offset=0x{SLTX_DEFAULT_OFF:X})"
+        )
+    else:
+        _out(
+            f'  python scripts/slot_ctl.py --serial <SERIAL> --profile "{_rel_display(prof_path)}" '
+            f"install-fbui --style ambient --wait-ms 15000"
+        )
+        _out(
+            f"  #    (Classic fallback: --style pro; slot offset=0x{SLTX_DEFAULT_OFF:X}, "
+            f"AMBA offset=0x{amba_off_display:X})"
+        )
     _out("")
     _out("BUILD-VERIFY: PASS")
     return 0

@@ -42,8 +42,19 @@ fallback = "lk_b"   # 兜底槽（保持原厂未改动）
 | `[[sym]]` | `name / addr / hits / kind / sig / auto`；缺 `addr` 或 `hits != 1` 视为 `UNKNOWN` |
 | `[cave]` | 空洞声明；`exec_verified = true` 必须附带 `provenance` 证据说明 |
 | `[arena]` | 运行期内存布局决策 |
+| `[slot_ui]` | 槽区 UI 后端：`backend = "fbui_pro"`（默认）或 `"fbui_xaga"`，见下 |
 
 未定位的符号保持省略 `addr`（`UNKNOWN`）。构建器与 `scripts/port_wizard.py` 遇到缺失的必填符号或未核实可执行性的空洞会直接拒绝构建。
+
+### `[slot_ui]` 槽区 UI 后端
+
+`core/slot_ui.py` 是唯一登记处，`build-verify` 的槽模块产物与 `slot_ctl.py install-fbui`
+都按它分派，未声明的后端名一律拒绝（不会静默回落到别的机型模块）。
+
+| `backend` | 说明 | 是否要求 profile 的 `fbui_pro` 符号 |
+|---|---|---|
+| `fbui_pro`（默认） | Ambient + AMBA 主题资源 + Classic ABL，产物 `fbui_ambient.sltx` / `ambient_assets.amba` / `fbui_pro.sltx` | 是 |
+| `fbui_xaga` | 机型本地渲染器（只读 L1 API 表 + 原厂菜单项表），产物 `fbui_xaga.sltx`，安装用 `install-fbui --style xaga` | 否 |
 
 ## 常用脚手架命令
 

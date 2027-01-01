@@ -14,6 +14,12 @@ fallback = "lk_b"
 # Public Block 3A POLICY-aware write guard (sets runtime CAP_WRITE_GUARD in L1ApiTable).
 write_guard = true
 
+[slot_ui]
+# Slot-module family that owns the screen (core/slot_ui.py backend registry).
+# fbui_xaga is self-contained: it uses only the L1 API table and reads the stock
+# boot-menu item table at runtime, so it needs no profile fbui_pro symbols.
+backend = "fbui_xaga"
+
 [device]
 vendor = "xiaomi"
 device = "xaga"

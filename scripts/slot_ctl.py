@@ -43,8 +43,10 @@ from core.m3_payloads import (
 from core.paths import (
     default_fastboot as _default_fastboot,
     env_with_fastboot,
+    host_path_for_exe,
     resolve_fastboot,
     resolve_path,
+    stage_dir_for,
     work_root,
 )
 from core.policy import (
@@ -76,6 +78,7 @@ from core.slot_policy import (
     refuse_fallback_write,
     resolve_work_slot,
 )
+from core.slot_ui import SlotUiError, build_primary_sltx
 from core.slotfmt import SLTX_DEFAULT_OFF, pack_slot_module
 
 SN_WANT_RE = re.compile(r'^SN_WANT\s*=\s*"([^"]+)"', re.M)
@@ -123,13 +126,31 @@ def fetch_bound_serial(fetch_tool: Path) -> str | None:
     return match.group(1) if match else None
 
 
-def run_stg1(fb: Path, serial: str, payload: bytes, timeout: int = 60) -> tuple[int, str]:
-    with tempfile.NamedTemporaryFile(prefix="m3stg1_", suffix=".bin", delete=False) as tf:
+def run_stg1(
+    fb: Path,
+    serial: str,
+    payload: bytes,
+    timeout: int = 60,
+    stage_dir: str | Path | None = None,
+) -> tuple[int, str]:
+    """Send `payload` via `fastboot stage` + `oem stg1 r`.
+
+    `fastboot stage <file>` opens the file in the *fastboot binary's* address
+    space, so on WSL with a Windows fastboot.exe the payload must be written to
+    a drvfs path and passed as a Windows path (see core.paths.stage_dir_for).
+    """
+    sdir, sdir_err = stage_dir_for(fb, stage_dir)
+    if sdir is None:
+        return 2, "[stage dir] " + sdir_err
+    with tempfile.NamedTemporaryFile(
+        prefix="m3stg1_", suffix=".bin", dir=str(sdir), delete=False
+    ) as tf:
         tf.write(payload)
         tmp_path = Path(tf.name)
     try:
+        stage_arg = host_path_for_exe(tmp_path)
         p1 = subprocess.run(
-            [str(fb), "-s", serial, "stage", str(tmp_path)],
+            [str(fb), "-s", serial, "stage", stage_arg],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -312,6 +333,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to fastboot binary (default: LK_FORGE_FASTBOOT -> vendored -> PATH)",
     )
     ap.add_argument("--fetch-tool", default=str(default_fetch_tool()), help="Read-only POLICY fetch tool")
+    ap.add_argument(
+        "--stage-dir",
+        default=None,
+        help=(
+            "Directory for `fastboot stage` payloads (default: system temp). "
+            "Required to be visible to the fastboot binary: with a Windows "
+            "fastboot.exe on WSL pass a /mnt/<drive>/... directory (or set "
+            "LK_FORGE_STAGE_DIR)."
+        ),
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_pol = sub.add_parser("policy", help="Read-modify-write POLICY switch page on the work slot")
@@ -344,8 +375,9 @@ def main(argv: list[str] | None = None) -> int:
     p_inf.add_argument("message", help="Short ASCII message to print from slot module")
 
     p_fb = sub.add_parser("install-fbui", help="Pack & install PIC fbui status screen module to slot")
-    p_fb.add_argument("--style", choices=("ambient", "pro", "abl", "min"), default="pro",
-                      help="ambient=Deep Space Aurora v9.2 + Classic fallback; pro=8x16 Classic ABL (default)")
+    p_fb.add_argument("--style", choices=("ambient", "pro", "abl", "min", "xaga"), default="pro",
+                      help="ambient=Deep Space Aurora v9.2 + Classic fallback; pro=8x16 Classic ABL (default); "
+                           "abl/min=stock-ABL look; xaga=xaga boot-menu renderer (core/fbui_xaga.py)")
     p_fb.add_argument("--wait-ms", type=int, default=15000,
                       help="Interactive key-polling idle timeout in ms for style=pro (0=draw once & return)")
 
@@ -411,18 +443,30 @@ def main(argv: list[str] | None = None) -> int:
             )
             for label, off, step_pl in plan:
                 print(f"[slot_ctl] install-fbui(ambient) {label} -> {work_slot}@0x{off:X} ({len(step_pl)} B)")
-                rc, out = run_stg1(fb, a.serial, step_pl, timeout=timeout)
+                rc, out = run_stg1(
+                    fb, a.serial, step_pl, timeout=timeout, stage_dir=a.stage_dir
+                )
                 print(out)
                 if rc != 0:
                     return rc
             return 0
-        if a.style == "pro":
+        if a.style == "xaga":
+            # core/fbui_xaga.py reads the stock boot-menu item table at runtime,
+            # so the package needs no profile symbols (same builder build-verify uses).
+            try:
+                pkg, body_len = build_primary_sltx("fbui_xaga", work_slot=work_slot)
+            except SlotUiError as exc:
+                print(f"ERROR: {exc}")
+                return 1
+            print(f"[slot_ctl] install-fbui(xaga) body={body_len} B sltx={len(pkg)} B")
+        elif a.style == "pro":
             body = build_fbui_pro_module(interactive_ms=max(0, a.wait_ms), work_slot=work_slot, symbols=syms)
         elif a.style == "abl":
             body = build_fbui_abl_module()
         else:
             body = build_fbui_min_module()
-        pkg = pack_slot_module(body)
+        if a.style != "xaga":
+            pkg = pack_slot_module(body)
         pl = build_slotwrite_payload(syms, SLTX_DEFAULT_OFF, pkg, part=work_slot)
     elif a.cmd == "run":
         pl = build_slotrun_payload(syms, part=work_slot)
@@ -431,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print(f"[slot_ctl] cmd={a.cmd} payload={len(pl)} B -> device {a.serial}")
-    rc, out = run_stg1(fb, a.serial, pl, timeout=timeout)
+    rc, out = run_stg1(fb, a.serial, pl, timeout=timeout, stage_dir=a.stage_dir)
     print(out)
     return rc
 
