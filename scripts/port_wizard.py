@@ -890,10 +890,18 @@ def cmd_build_verify(args: argparse.Namespace) -> int:
         _out("  [PASS] Mirror image built (superset byte-match skipped for overlay/--no-write-guard).")
 
     # 5. Build SLTX slot modules (Ambient + AMBA v2 asset pack + Classic fbui_pro)
+    # orchestrate 配了 LK_FORGE_SIGN_TOOL 时会额外产出「外部 OEM 重签」那份
+    # （`<mirror>-signed.img`）：preloader 只认厂商 legacy 签的机型（如 xaga）
+    # 必须刷它；G5 验的也是它。没有就不列，行为与旧版一致。
+    signed_out = mirror_out.with_name(mirror_out.stem + "-signed" + mirror_out.suffix)
+    flash_target = signed_out if signed_out.is_file() else mirror_out
     artifacts: list[tuple[str, Path, int, str]] = [
         ("stock_base", stock_path, stock_path.stat().st_size, stock_img.sha256),
         ("mirror_img", mirror_out, mirror_out.stat().st_size, sha256_file(mirror_out)),
     ]
+    if flash_target is signed_out:
+        artifacts.append(("mirror_signed", signed_out, signed_out.stat().st_size,
+                          sha256_file(signed_out)))
     amba_off_display = 0x720000
     _out(f"\n[4/5] Build SLTX slot modules (backend: {slot_ui_backend})")
     if args.skip_slots:
@@ -956,10 +964,12 @@ def cmd_build_verify(args: argparse.Namespace) -> int:
     _out("  [REDLINE 4]   Read back & verify SHA-256 BEFORE cold-boot reboot-bootloader.")
     _out("")
     _out("  # 1. Flash mirror image ONLY to declared work slot:")
-    _out(f'  fastboot -s <SERIAL> flash {work_slot} "{mirror_out}"')
+    if flash_target is signed_out:
+        _out("  #    (using the externally re-signed artifact — this is the one G5 verified)")
+    _out(f'  fastboot -s <SERIAL> flash {work_slot} "{flash_target}"')
     _out("")
     _out("  # 2. Read back work slot (if your rescue/readback path supports it) and verify")
-    _out(f"  #    SHA-256 == {sha256_file(mirror_out)}")
+    _out(f"  #    SHA-256 == {sha256_file(flash_target)}")
     _out("  # 3. Cold-boot verify mirror image:")
     _out("  fastboot -s <SERIAL> reboot-bootloader")
     _out("")

@@ -41,6 +41,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -50,7 +51,7 @@ for _p in (str(ROOT), str(ROOT / "build")):
         sys.path.insert(0, _p)
 
 from core.lkprofile import MtkImageError, MtkLkImage, parse_mtk_parts
-from core.paths import resolve_path, signer_dir
+from core.paths import get_var, resolve_path, signer_dir
 from core.policy import CAP_WRITE_GUARD
 from core.profile_loader import (
     ProfileError,
@@ -529,6 +530,27 @@ def _image_triples(blob: bytes, signer: Path) -> list:
     return out
 
 
+def pad_container_tail(img: bytearray, signer: Path) -> int:
+    """用零把镜像补到「最后一个 part 的对齐尾」——只在需要时补（返回补了几字节）。
+
+    为什么需要：`verify_mtk_image.py --all` 会要求文件覆盖末段的 padded data；
+    有些原厂容器（xaga）把自己的文件尾停在 padded 尾前 4 B，于是同一个验签器在
+    原厂镜像上也会报 `padded data exceeds file size`。补零不改变任何 part 内容或
+    签名（超出的只是容器外的填充），但让 G5 能在产物上真正跑出 VALID。
+    """
+    sys.path.insert(0, str(signer))
+    import sign_mtk_cert as S
+
+    end = 0
+    for _i, _o, doff, _n, hdr in S.parse_part_headers(bytes(img)):
+        end = max(end, doff + hdr.padded_data_size())
+    added = end - len(img)
+    if added > 0:
+        img.extend(bytes(added))
+        return added
+    return 0
+
+
 def rehash_override(img: bytearray, signer: Path, keep_size: int,
                    base: bytes | None = None) -> tuple[bytearray, dict]:
     """把**每个被改动过的图像 part** 的两个摘要写进**它自己** CERT2 的 hash-override 块。
@@ -608,13 +630,19 @@ def rehash_override(img: bytearray, signer: Path, keep_size: int,
     if len(img) > keep_size:
         tail = bytes(img[keep_size:])
         if tail.strip(b"\x00"):
-            raise ValueError("override 后镜像长 %d > %d，且尾巴不是全零，不敢裁"
-                             % (len(img), keep_size))
-        img = img[:keep_size]
-        info["trimmed"] = len(tail)
+            # Base 的容器正好收在文件尾（例如 xaga：最后一段 lk_main_dtb 之后没有任何
+            # 零填充），插入的 override 让容器合法地变长，没有"尾巴"可裁。这不是错：
+            # 镜像只需 <= 分区大小，且 add-only superset 闸门本来就按 dsize 比对 part
+            # 链（允许 CERT2 增长平移后段）。保持增长，调用方会用**实际**镜像重算
+            # container_end / 追加区坐标。
+            info["grown"] = len(img) - keep_size
+        else:
+            img = img[:keep_size]
+            info["trimmed"] = len(tail)
     elif len(img) < keep_size:
         img = img + bytes(keep_size - len(img))
         info["padded"] = keep_size - len(img)
+    info["size_after"] = len(img)
     return img, info
 
 
@@ -1106,6 +1134,25 @@ def _mtk_image_count(blob: bytes, signer: Path) -> int:
                if (h.img_type >> 24) != (S.IMG_TYPE_GROUP_CERT >> 24))
 
 
+def _scan_parts_padded(tool: Path, blob: bytes, signer: Path) -> tuple[int, int, int, str]:
+    """像 `_scan_parts` 那样跑验签器，但喂给它一份「尾部对齐过」的临时副本。
+
+    有的原厂容器把文件尾停在最后一个 part 的 padded 尾之前（xaga 差 4 B），
+    `verify_mtk_image.py` 会直接 `padded data exceeds file size` 判死 —— 那是
+    封装尺寸问题，不是签名问题。补零只在临时副本里做（part 内容/签名一字未动），
+    让"基座"这一侧也能给出真实的 part 数，否则 G5 永远只能 UNKNOWN/RED。
+    """
+    padded = bytearray(blob)
+    pad_container_tail(padded, signer)
+    with tempfile.NamedTemporaryFile(suffix=".img", delete=False) as tf:
+        tf.write(bytes(padded))
+        tmp = Path(tf.name)
+    try:
+        return _scan_parts(tool, tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def gate_g5(out_path: Path, signer: Path, base_path: Path | None = None,
             out_blob: bytes | None = None, base_blob: bytes | None = None) -> tuple[str, str]:
     """G5：产物每个 part 都必须验签 VALID，**且 part 数要三方对得上**。
@@ -1113,15 +1160,22 @@ def gate_g5(out_path: Path, signer: Path, base_path: Path | None = None,
     旧判据是 `VALID == 工具自己打印的 part 数` —— 那是自证：工具只解析出 1 个 part 也照样绿。
     现在要求三条同时成立（P4：核不了就 UNKNOWN-red，不许当绿）：
       ① 工具打印的 part 数 == 从镜像字节里数出来的图像 part 数（不信工具）；
-      ② 产物 part 数 == 基座 part 数（Z8=4、Y37=5 就是这么来的）；
-      ③ VALID == part 数 且 INVALID == 0。
+      ② 「镜像字节里数出的图像 part 数」产物 == 基座（Z8=4、Y37=5 就是这么来的）；
+      ③ VALID == part 数 且 INVALID == 0；基座那一侧自身也必须验签干净
+         （工具只报得出 3/4 是合法的——原厂可以只给部分 part 上签，xaga 的
+         lk_main_dtb 原厂就没签；但基座报出来的必须全 VALID、不能有 INVALID）。
     """
     tool = signer / "verify_mtk_image.py"
     if not tool.exists():
         return GATE_UNKNOWN, "找不到 %s：验签器不在，part 数与签名都无从核（UNKNOWN ≠ PASS）" % tool
     try:
         valid, bad, parts, _ = _scan_parts(tool, out_path)
-        bvalid, bbad, bparts, _ = _scan_parts(tool, base_path) if base_path else (0, 0, 0, "")
+        if base_path is None:
+            bvalid, bbad, bparts = 0, 0, 0
+        elif base_blob is not None:
+            bvalid, bbad, bparts, _ = _scan_parts_padded(tool, base_blob, signer)
+        else:
+            bvalid, bbad, bparts, _ = _scan_parts(tool, base_path)
         o_cnt = _mtk_image_count(out_blob if out_blob is not None else out_path.read_bytes(), signer)
         b_cnt = (_mtk_image_count(base_blob if base_blob is not None else base_path.read_bytes(), signer)
                  if base_path is not None else 0)
@@ -1132,11 +1186,17 @@ def gate_g5(out_path: Path, signer: Path, base_path: Path | None = None,
     if parts != o_cnt:
         return GATE_RED, ("工具报 %d 个 part，镜像字节里数出 %d 个 —— 验签器与镜像不一致"
                           "（VALID=%d INVALID=%d）" % (parts, o_cnt, valid, bad))
-    if base_path is not None and (bparts != b_cnt or o_cnt != b_cnt):
-        return GATE_RED, ("part 数：产物 %d（工具 %d）≠ 基座 %d（工具 %d）"
-                          % (o_cnt, parts, b_cnt, bparts))
+    if base_path is not None and o_cnt != b_cnt:
+        return GATE_RED, ("图像 part 数：产物 %d ≠ 基座 %d（丢/多 part）"
+                          % (o_cnt, b_cnt))
+    if base_path is not None and bparts > b_cnt:
+        return GATE_RED, ("基座工具报 %d 个 part > 字节里数出 %d 个 —— 验签器与基座不一致"
+                          % (bparts, b_cnt))
+    if base_path is not None and (bbad != 0 or bvalid != bparts):
+        return GATE_RED, ("基座自身验签不干净：VALID=%d/%d INVALID=%d"
+                          % (bvalid, bparts, bbad))
     tail = ("未给基座：只做「工具 vs 镜像字节」的双向核对" if base_path is None
-            else "基座 %d" % b_cnt)
+            else "基座 %d part，工具验到 %d 个全 VALID" % (b_cnt, bvalid))
     return (GATE_PASS if (valid == parts and bad == 0) else GATE_RED), \
            "verify_mtk_image --all → VALID=%d/%d INVALID=%d（镜像字节数出 %d；%s）" % (
                valid, parts, bad, o_cnt, tail)
@@ -1185,6 +1245,12 @@ def main(argv=None) -> int:
                          "常量表只有一份写者：默认就是 manifest 的 consts")
     ap.add_argument("--signer", default=None,
                     help="mtksign 目录（缺省读 LK_FORGE_MTKSIGN / LK_SIGNER_DIR；离线构建无需）")
+    ap.add_argument("--sign-tool", default=None,
+                    help="外部重签脚本（缺省读 LK_FORGE_SIGN_TOOL）。契约："
+                         "`python <tool> <in.img> -o <out.img>`；用于 preloader "
+                         "必须走 OEM legacy 重签的机型（如 xaga）：先由本工具产出"
+                         "override 镜像，再交给它把每个 part 重新签好，G5 对重签产物验"
+                         "签")
     ap.add_argument("--allow-skip", action="append", default=[], metavar="GATE",
                     help="把 UNKNOWN 状态的闸门显式放行（可重复，只认 %s）。默认一个都不放行 —— "
                          "SKIP 不是绿（P4）" % "/".join(GATE_IDS))
@@ -1551,6 +1617,14 @@ def main(argv=None) -> int:
         appended = apply_appends(img, prof, SLOT.container_end(bytes(img)))
     except SystemExit as e:
         return int(e.code or 2)
+    if (signer / "sign_mtk_cert.py").exists():
+        try:
+            padded = pad_container_tail(img, signer)
+        except Exception as e:
+            return refuse("容器尾对齐失败：%s" % e)
+        if padded:
+            print("PAD 容器尾补零 %d B（让验签器能读到末段 padded data）" % padded)
+
     if a.out:
         out = Path(a.out)
     else:
@@ -1599,7 +1673,33 @@ def main(argv=None) -> int:
         print("P4  %s : 追加区 %d 件从盘上回读 sha256 == 源（file 0x%X 起）"
               % (GATE_PASS, len(appended), appended[0][1]))
 
-    st5, why5 = gate_g5(out, signer, base_path, out_blob=bytes(img), base_blob=base)
+    # ---- 可选：外部 OEM 重签（preloader 只认厂商 legacy 签的机型，如 xaga）----
+    # 本工具先把改动 part 的 CERT2 摘要写成 hash-override；有的 preloader 还会要求
+    # 每个 sub-image 都有完整的厂商签名段，那就再接一段外部重签工具（它会把所有
+    # part 重新签好）。G5 验的是**重签后**那份产物，因为那才是要刷进设备的字节。
+    sign_raw = a.sign_tool or get_var("LK_FORGE_SIGN_TOOL", "") or ""
+    g5_target: Path = out
+    g5_blob: bytes = bytes(img)
+    if sign_raw.strip():
+        tool = norm_path(sign_raw.strip())
+        if not tool.is_file():
+            return refuse("--sign-tool / LK_FORGE_SIGN_TOOL 找不到：%s" % tool)
+        signed = out.with_name(out.stem + "-signed" + out.suffix)
+        r = subprocess.run(
+            [sys.executable, str(tool), str(out), "-o", str(signed)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if r.returncode != 0 or not signed.is_file():
+            tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-6:]
+            print("SIGN  %s : %s 失败（exit=%d）" % (GATE_RED, tool.name, r.returncode))
+            for x in tail:
+                print("        " + x)
+            return 3
+        g5_target, g5_blob = signed, signed.read_bytes()
+        print("SIGN  %s -> %s  %d B  sha256=%s" % (
+            tool.name, signed.name, len(g5_blob), hashlib.sha256(g5_blob).hexdigest()))
+
+    st5, why5 = gate_g5(g5_target, signer, base_path, out_blob=g5_blob, base_blob=base)
     ok5 = gate("G5", st5, why5)
     st2, why2 = gate_g2(bytes(img), base, prof)
     if st2 == GATE_NA:

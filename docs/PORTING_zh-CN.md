@@ -35,7 +35,22 @@ LK_FORGE_STOCK_IMG=/path/to/your/stock-lk.img
 LK_FORGE_FASTBOOT=/path/to/platform-tools/fastboot
 # 可选：仅目标设备 Preloader 要求重签时配置
 # LK_FORGE_MTKSIGN=/path/to/mtksign
+# 可选：外部 OEM 重签脚本。契约：`python <tool> <in.img> -o <out.img>`
+# LK_FORGE_SIGN_TOOL=/path/to/auto_process_mtk.py
 ```
+
+`LK_FORGE_MTKSIGN` 提供 **G5** 门要用的 `verify_mtk_image.py` / `sign_mtk_cert.py`
+工具链（构建器也用它写入 CERT2 摘要 override）。有些 Preloader 还要求**每个**
+sub-image 都带完整厂商 legacy 签名；这类机型再配 `LK_FORGE_SIGN_TOOL`（或
+`--sign-tool`）指到你的重签脚本。构建器会在 `lk-forged.img` 旁边产出
+`lk-forged-signed.img`，**G5 验的就是这份重签产物**——因为要刷的是它；
+`build-verify` 会把它列成 `mirror_signed`，刷机提示也指向它。
+
+G5 的判据：工具自报的 part 数必须等于从镜像字节里数出的图像 part 数（工具乱报/
+被截断都过不了），产物的图像 part 数必须等于基座，`VALID == part 数` 且
+`INVALID == 0`，且基座那一侧自身也要验签干净。原厂容器可以只给部分 part 上签
+（xaga 的 `lk_main_dtb` 原厂就没签：基座 4 个 part、只能验到 3 个），但重签产物
+预期 4 个全签。
 
 ### 1.3 先跑一遍离线完整性验证
 

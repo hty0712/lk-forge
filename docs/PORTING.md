@@ -35,7 +35,25 @@ LK_FORGE_STOCK_IMG=/path/to/your/stock-lk.img
 LK_FORGE_FASTBOOT=/path/to/platform-tools/fastboot
 # Optional: only needed if your device's Preloader requires re-signing
 # LK_FORGE_MTKSIGN=/path/to/mtksign
+# Optional: external OEM re-sign tool. Contract: `python <tool> <in.img> -o <out.img>`
+# LK_FORGE_SIGN_TOOL=/path/to/auto_process_mtk.py
 ```
+
+`LK_FORGE_MTKSIGN` supplies the `verify_mtk_image.py` / `sign_mtk_cert.py`
+toolchain that gate **G5** uses (and that the builder uses to insert the CERT2
+hash override). Some Preloaders additionally demand that **every** sub-image
+carry a full vendor legacy signature; for those set `LK_FORGE_SIGN_TOOL` (or
+`--sign-tool`) to your re-sign script. The builder then produces
+`lk-forged-signed.img` next to `lk-forged.img`, and **G5 verifies that signed
+artifact** because it is the one you flash. `build-verify` lists it as
+`mirror_signed` and prints the flash command against it.
+
+What G5 checks: tool-reported part count == image parts counted from raw bytes
+(so a lying/truncating tool cannot self-certify), product image-part count ==
+stock image-part count, `VALID == parts` with `INVALID == 0`, and the stock side
+must itself verify clean. A stock container may legitimately sign only some of
+its parts (xaga's `lk_main_dtb` ships unsigned: stock = 4 parts / 3 verifiable);
+the re-signed artifact is expected to sign all 4.
 
 ### 1.3 Run the Offline Integrity Suite
 
