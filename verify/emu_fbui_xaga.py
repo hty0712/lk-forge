@@ -54,10 +54,13 @@ from core.fbui_xaga import (  # noqa: E402
     EXPDB_PAGE_SIZE,
     EXPDB_RING_OFF,
     EXPDB_RING_SIZE,
+    API_CUR_TIME,
     API_DISP_UPD,
     API_GD_PTR,
     API_MEMALIGN,
     API_UI_STATE,
+    SEL_ANIM_FRAMES,
+    SEL_ANIM_MS,
     AVB_OPS_VA,
     AVB_PRELOAD_VA,
     BOOT_PART_SIZE,
@@ -161,6 +164,7 @@ BIO_WRITE_STUB = API_BASE + 0x2300   # bio_write(dev, buf, off, len) stand-in
 BIO_CLOSE_STUB = API_BASE + 0x2400   # bio_close(dev) stand-in
 BIO_READ_STUB = API_BASE + 0x2500    # bio_read(dev, buf, off, len) stand-in
 INFO_STUB = API_BASE + 0x2600        # fastboot_info(cstr) stand-in
+CUR_TIME_STUB = API_BASE + 0x2700    # current_time() ms stand-in
 EXPDB_PAGE0 = 0x70000000             # fake expdb ring page source
 STAGE_BASE = 0x50000000              # fake heap for the staged boot image
 STAGE_MAP = 0x40000
@@ -190,6 +194,9 @@ class Emu:
             "lk_a", stage_min=EMU_STAGE_MIN, stage_max=EMU_STAGE_MAX
         )
         self.disp_calls = 0
+        self.disp_trace: list[tuple[int, ...]] = []      # probed pixels per disp
+        self.disp_points: tuple[tuple[int, int], ...] = ()
+        self.now_ms = 0                                  # fake current_time()
         self.memalign_calls: list[tuple[int, int]] = []
         self.marks: list[tuple[int, int, int]] = []      # (offset, id, value)
         self.bio_opens: list[bytes] = []
@@ -229,6 +236,7 @@ class Emu:
         uc.mem_write(API_BASE + API_BIO_CLOSE, struct.pack("<Q", BIO_CLOSE_STUB))
         uc.mem_write(API_BASE + API_BIO_READ, struct.pack("<Q", BIO_READ_STUB))
         uc.mem_write(API_BASE + API_INFO, struct.pack("<Q", INFO_STUB))
+        uc.mem_write(API_BASE + API_CUR_TIME, struct.pack("<Q", CUR_TIME_STUB))
         uc.mem_map(EXPDB_PAGE0 & ~0xFFF, 0x2000)
         # AvbOps.get_preloaded_partition starts NULL, exactly like stock
         uc.mem_write(AVB_PRELOAD_VA, struct.pack("<Q", 0))
@@ -236,13 +244,24 @@ class Emu:
         uc.mem_write(DISP_STUB, struct.pack("<I", 0x14000000))
         # memalign / bio stubs: infinite loop, served by the code hooks below
         for stub in (MEMALIGN_STUB, BIO_OPEN_STUB, BIO_WRITE_STUB, BIO_CLOSE_STUB,
-                     BIO_READ_STUB, INFO_STUB):
+                     BIO_READ_STUB, INFO_STUB, CUR_TIME_STUB):
             uc.mem_write(stub, struct.pack("<I", 0x14000000))
 
         def on_code(u, address, size, _ud):
             if address == DISP_STUB:
                 self.disp_calls += 1
+                if self.disp_points:
+                    fb = bytes(u.mem_read(FB_BASE, WIDTH * HEIGHT * 4))
+                    self.disp_trace.append(tuple(
+                        struct.unpack_from("<I", fb, (y * WIDTH + x) * 4)[0]
+                        for x, y in self.disp_points
+                    ))
                 u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
+        def on_cur_time(u, address, size, _ud):
+            self.now_ms += 5                     # 5 ms per read, monotonic
+            u.reg_write(UC_ARM64_REG_X0, self.now_ms)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
 
         def on_memalign(u, address, size, _ud):
             boundary = u.reg_read(UC_ARM64_REG_X0)
@@ -314,6 +333,9 @@ class Emu:
         uc.hook_add(UC_HOOK_CODE, on_bio_close, begin=BIO_CLOSE_STUB, end=BIO_CLOSE_STUB + 3)
         uc.hook_add(UC_HOOK_CODE, on_bio_read, begin=BIO_READ_STUB, end=BIO_READ_STUB + 3)
         uc.hook_add(UC_HOOK_CODE, on_info, begin=INFO_STUB, end=INFO_STUB + 3)
+        uc.hook_add(
+            UC_HOOK_CODE, on_cur_time, begin=CUR_TIME_STUB, end=CUR_TIME_STUB + 3
+        )
 
         # ui_state initial: stale DRAM, no sel/drawn
         self.set_ui(sel=0xA5, drawn=0xFF)
@@ -400,6 +422,11 @@ class Emu:
         out_ptr = struct.unpack("<Q", uc.mem_read(out_ptr_va, 8))[0]
         out_num = struct.unpack("<Q", uc.mem_read(out_num_va, 8))[0]
         return ret, out_ptr, out_num
+
+    def trace_disp(self, points: tuple[tuple[int, int], ...]) -> None:
+        """Probe `points` at every disp_update; results land in disp_trace."""
+        self.disp_points = tuple(points)
+        self.disp_trace = []
 
     def px(self, x: int, y: int) -> int:
         off = (y * WIDTH + x) * 4
@@ -509,8 +536,11 @@ def main() -> int:
     # 6. new menu index repaints one highlighted row inside the block
     if emu.call(3, 1) != 1:
         failures.append("menu index change must return 1")
-    if emu.disp_calls != 2:
-        failures.append(f"menu index change disp_update count {emu.disp_calls} != 2")
+    if emu.disp_calls != 1 + SEL_ANIM_FRAMES + 1:
+        failures.append(
+            f"menu index change disp_update count {emu.disp_calls} != "
+            f"{1 + SEL_ANIM_FRAMES + 1} (slide frames + settle)"
+        )
     if emu.ui_word(UI_SEL_OFF) != 1:
         failures.append("menu index change must store sel=1")
     if emu.px(*rows[1]) != C_SEL_BOX or emu.px(*rows[0]) != C_BOX:
@@ -522,12 +552,16 @@ def main() -> int:
     #     framebuffer before/after and require the diff to stay inside the item
     #     block (never the header band or the footer strip).
     before = bytes(emu.uc.mem_read(FB_BASE, WIDTH * HEIGHT * 4))
+    bg_pixels = emu.count(C_BG)
     calls = emu.disp_calls
     if emu.call(3, 2) != 1:
         failures.append("sel=2 must return 1")
     after = bytes(emu.uc.mem_read(FB_BASE, WIDTH * HEIGHT * 4))
-    if emu.disp_calls != calls + 1:
-        failures.append("sel change must trigger exactly one disp_update")
+    if emu.disp_calls != calls + SEL_ANIM_FRAMES + 1:
+        failures.append(
+            f"sel change disp_update count {emu.disp_calls - calls} != "
+            f"{SEL_ANIM_FRAMES + 1}"
+        )
     rows_all = row_probe_points(emu)
     box_h = HEIGHT >> 4
     top = min(rows_all[1][1], rows_all[2][1]) - box_h // 2 - 1
@@ -540,8 +574,13 @@ def main() -> int:
                 failures.append(f"sel change repainted row y={y} outside the block")
                 break
             diff_bytes += 1
-    if diff_bytes > 2 * box_h + 4:
-        failures.append(f"sel change touched {diff_bytes} rows, expected <= 2 boxes")
+    span = (HEIGHT >> 3) + box_h          # swept capsule between two rows
+    if diff_bytes > span + 4:
+        failures.append(
+            f"sel change touched {diff_bytes} rows, expected <= {span} (sweep span)"
+        )
+    if emu.count(C_BG) != bg_pixels:
+        failures.append("animated sel change must not repaint the background")
     if emu.call(3, 2) != 1:
         failures.append("repeat sel=2 must stay claimed")
 
@@ -597,6 +636,46 @@ def main() -> int:
         failures.append("sel=3 with row 3 invalid must still return 1")
     if emu.count(C_SEL_BOX) != 0:
         failures.append("invalid selection must not highlight any row")
+
+    # 11b. a selection change animates: the highlight capsule slides frame by
+    #      frame from the old row to the new row -- it covers the old row on the
+    #      first frame, crosses the gap in between and settles on the new row;
+    #      one disp_update per frame, paced by current_time(), never a full
+    #      background repaint and never both rows at once.
+    if emu.call(2, 0) != 1:
+        failures.append("logo repaint before the animation case must claim")
+    r0 = rows3[0][1]
+    r1 = rows3[1][1]
+    x_in = (WIDTH >> 4) + 8
+    emu.trace_disp(((x_in, r0), (x_in, (r0 + r1) // 2), (x_in, r1)))
+    t_ms = emu.now_ms
+    bg_before = emu.count(C_BG)
+    if emu.call(3, 1) != 1:
+        failures.append("animated sel 0 -> 1 must return 1")
+    tr = list(emu.disp_trace)
+    emu.trace_disp(())
+    if len(tr) != SEL_ANIM_FRAMES + 1:
+        failures.append(
+            f"animation disp_update count {len(tr)} != {SEL_ANIM_FRAMES + 1}"
+        )
+    else:
+        if tr[0][0] != C_SEL_BOX:
+            failures.append(f"first frame must still cover the old row {tr[0]}")
+        if not any(f[1] == C_SEL_BOX for f in tr[:-1]):
+            failures.append("no intermediate frame covered the gap between the rows")
+        if tr[-1][2] != C_SEL_BOX or tr[-1][0] != C_BOX:
+            failures.append(f"last frame must settle on the new row {tr[-1]}")
+        if any(f[0] == C_SEL_BOX and f[2] == C_SEL_BOX for f in tr):
+            failures.append("capsule must never cover both rows at once")
+    spent = emu.now_ms - t_ms
+    if spent < SEL_ANIM_MS * SEL_ANIM_FRAMES:
+        failures.append(
+            f"animation ran {spent} ms, expected >= {SEL_ANIM_MS * SEL_ANIM_FRAMES}"
+        )
+    if spent > SEL_ANIM_MS * SEL_ANIM_FRAMES + 120:
+        failures.append(f"animation overran the frame budget ({spent} ms)")
+    if emu.count(C_BG) != bg_before:
+        failures.append("animation must not repaint the background")
 
     # 11. EVT_BOOT_BANNER (4) repaints the badge overlay on a stock warning screen
     emu.set_ui(sel=0, drawn=1)

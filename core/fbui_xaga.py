@@ -43,6 +43,7 @@ _KS = Ks(KS_ARCH_ARM64, KS_MODE_LITTLE_ENDIAN)
 API_INFO = 0x08
 API_GD_PTR = 0x28
 API_DISP_UPD = 0x38
+API_CUR_TIME = 0x90
 API_UI_STATE = 0x98
 API_MEMALIGN = 0xC0
 API_BIO_OPEN = 0x10
@@ -168,6 +169,14 @@ ITEM_SCALE = 4
 TITLE_SCALE = 3
 FOOTER_SCALE = 2
 BRAND_SCALE = 2
+
+# Highlight capsule slide animation (menu selection change).
+# SEL_ANIM_FRAMES frames, one per SEL_ANIM_MS milliseconds -> ~120 ms of travel.
+# Each frame repaints the two static rows, draws the capsule at the interpolated
+# y and issues exactly one disp_update (measured 2.2 ms on the xaga panel).
+SEL_ANIM_FRAMES = 8
+SEL_ANIM_MS = 15
+SEL_ANIM_SPINS = 200000
 
 
 def _mov32(reg: str, value: int) -> str:
@@ -530,6 +539,215 @@ rs_ret:
     ldr x21, [sp, #0x18]
     ldr x20, [sp, #0x10]
     ldp x29, x30, [sp], #0x30
+    ret
+
+// ---------------------------------------------------------------------------
+// row_y(w0 = stock item index)
+//   returns w0 = box y of that entry and w1 = 1, or w1 = 0 when the entry is
+//   not selectable.  Same geometry as draw_row/draw_ui (layout()).
+//   Keeps x19..x28 untouched (they carry width/height/stride/fb/api across the
+//   whole module) and clobbers only x0..x15.
+// ---------------------------------------------------------------------------
+row_y:
+    stp x29, x30, [sp, #-0x20]!
+    mov w9, w0                          // stock index
+{_entry_addr("x12", "w9")}
+    ldrb w0, [x12, #{MENU_VALID_OFF}]
+    cbz w0, ry_invalid
+    mov w8, #0                          // ordinal
+    mov w1, #0
+ry_ord:
+    cmp w1, w9
+    b.hs ry_ord_done
+{_entry_addr("x12", "w1")}
+    ldrb w13, [x12, #{MENU_VALID_OFF}]
+    cbz w13, ry_ord_next
+    add w8, w8, #1
+ry_ord_next:
+    add w1, w1, #1
+    b ry_ord
+ry_ord_done:
+    bl layout                           // w10=y0 w13=step w14=box_h
+    mul w0, w8, w13
+    add w0, w10, w0
+    mov w1, #1
+    b ry_ret
+ry_invalid:
+    mov w0, #0
+    mov w1, #0
+ry_ret:
+    ldp x29, x30, [sp], #0x20
+    ret
+
+// ---------------------------------------------------------------------------
+// draw_capsule(w0 = capsule y, x1 = label string or NULL)
+//   draws ONLY the highlight capsule (selected box + inverse label) at an
+//   arbitrary y, so a selection change can slide the capsule between rows
+//   without touching the rest of the frame.  Geometry identical to draw_row.
+//   clobbers only x0..x15.
+// ---------------------------------------------------------------------------
+draw_capsule:
+    stp x29, x30, [sp, #-0x30]!
+    str w0, [sp, #0x10]                 // capsule y
+    str x1, [sp, #0x18]                 // label
+    lsr w0, w24, #4                     // x = margin
+    ldr w1, [sp, #0x10]                 // y
+    lsr w2, w24, #4
+    sub w2, w24, w2, lsl #1             // box width
+    lsr w3, w25, #4                     // box height
+{_color("w4", PAL_SEL_BOX)}
+    bl fill_rect
+    ldr x0, [sp, #0x18]
+    cbz x0, dc_ret
+    mov w1, #{ITEM_SCALE}
+    bl text_px
+    lsr w1, w24, #4
+    sub w2, w24, w1, lsl #1
+    sub w0, w2, w0
+    lsr w0, w0, #1
+    add w0, w0, w1                      // x = margin + (box - tw)/2
+    ldr w1, [sp, #0x10]
+    lsr w13, w25, #5
+    sub w13, w13, #{_HALF()}
+    add w1, w1, w13                     // y = capsule_y + h/32 - glyph/2
+    ldr x2, [sp, #0x18]
+    mov w3, #{ITEM_SCALE}
+{_color("w4", PAL_SEL_TEXT)}
+    bl draw_text
+dc_ret:
+    ldp x29, x30, [sp], #0x30
+    ret
+
+// ---------------------------------------------------------------------------
+// animate_sel(w0 = old index, w1 = new index)
+//   slides the highlight capsule from the old row to the new row in
+//   SEL_ANIM_FRAMES frames paced by api->current_time() (SEL_ANIM_MS apart).
+//   Every frame repaints the two affected rows as static content, draws the
+//   capsule at the interpolated y and refreshes the display once.  Falls back
+//   to repaint_sel() when either index is invalid, the new entry has no label
+//   or the api exposes no clock.  All animation state lives on the stack so
+//   x19..x28 stay intact for the drawing helpers.
+// ---------------------------------------------------------------------------
+animate_sel:
+    stp x29, x30, [sp, #-0x70]!
+    str w0, [sp, #0x10]                 // old index
+    str w1, [sp, #0x18]                 // new index
+    ldr x9, [x19, #{API_CUR_TIME}]
+    cbz x9, as_fallback
+    blr x9
+    str w0, [sp, #0x38]                 // t0 (ms)
+    ldr w1, [sp, #0x18]
+{_entry_addr("x12", "w1")}
+    ldr x9, [x12, #{MENU_LABEL_OFF}]
+    cbz x9, as_fallback
+    str x9, [sp, #0x30]                 // capsule label
+    ldr w0, [sp, #0x10]
+    bl row_y
+    cbz w1, as_fallback
+    str w0, [sp, #0x20]                 // y_old
+    ldr w0, [sp, #0x18]
+    bl row_y
+    cbz w1, as_fallback
+    str w0, [sp, #0x28]                 // y_new
+    // row range swept by the capsule: [lo..hi] stock indices, inclusive
+    ldr w10, [sp, #0x10]
+    ldr w11, [sp, #0x18]
+    cmp w10, w11
+    b.ls as_range_ok
+    mov w12, w10
+    mov w10, w11
+    mov w11, w12
+as_range_ok:
+    str w10, [sp, #0x58]                // lo
+    str w11, [sp, #0x60]                // hi
+    ldr w10, [sp, #0x20]
+    str w10, [sp, #0x50]                // prev capsule y = y_old
+    mov w10, #1
+    str w10, [sp, #0x40]                // frame 1..SEL_ANIM_FRAMES
+as_loop:
+    str wzr, [sp, #0x48]                // bounded spin counter
+as_wait:
+    ldr x9, [x19, #{API_CUR_TIME}]
+    blr x9
+    ldr w1, [sp, #0x38]
+    ldr w2, [sp, #0x40]
+    mov w3, #{SEL_ANIM_MS}
+    mul w2, w2, w3
+    add w1, w1, w2
+    subs w1, w1, w0
+    b.le as_draw
+    ldr w2, [sp, #0x48]
+    add w2, w2, #1
+    str w2, [sp, #0x48]
+{_mov32("w3", SEL_ANIM_SPINS)}
+    cmp w2, w3
+    b.lo as_wait
+as_draw:
+    // ---- erase the previous capsule position back to the background ----
+    lsr w0, w24, #4
+    ldr w1, [sp, #0x50]
+    lsr w2, w24, #4
+    sub w2, w24, w2, lsl #1
+    lsr w3, w25, #4
+{_color("w4", PAL_BG)}
+    bl fill_rect
+    // ---- repaint every row the capsule has crossed as static content ----
+    ldr w10, [sp, #0x58]
+    str w10, [sp, #0x68]
+as_rows:
+    ldr w0, [sp, #0x68]
+    mov w1, #0
+    bl draw_row
+    ldr w10, [sp, #0x68]
+    add w10, w10, #1
+    str w10, [sp, #0x68]
+    ldr w11, [sp, #0x60]
+    cmp w10, w11
+    b.ls as_rows
+    // ---- draw the capsule at the interpolated y ----
+    ldr w1, [sp, #0x28]
+    ldr w2, [sp, #0x20]
+    sub w1, w1, w2
+    ldr w10, [sp, #0x40]
+    mul w1, w1, w10
+    mov w3, #{SEL_ANIM_FRAMES}
+    sdiv w1, w1, w3
+    add w0, w2, w1                      // interpolated capsule y
+    str w0, [sp, #0x50]                 // remember for the next erase
+    ldr x1, [sp, #0x30]
+    bl draw_capsule
+    mov w0, #0
+    mov w1, #0
+    mov w2, w24
+    mov w3, w25
+    ldr x9, [x19, #{API_DISP_UPD}]
+    cbz x9, as_next
+    blr x9
+as_next:
+    ldr w10, [sp, #0x40]
+    add w10, w10, #1
+    str w10, [sp, #0x40]
+    mov w11, #{SEL_ANIM_FRAMES}
+    cmp w10, w11
+    b.le as_loop
+    // ---- settle on the exact highlighted row ----
+    ldr w0, [sp, #0x18]
+    mov w1, #1
+    bl draw_row
+    mov w0, #0
+    mov w1, #0
+    mov w2, w24
+    mov w3, w25
+    ldr x9, [x19, #{API_DISP_UPD}]
+    cbz x9, as_done
+    blr x9
+    b as_done
+as_fallback:
+    ldr w0, [sp, #0x10]
+    ldr w1, [sp, #0x18]
+    bl repaint_sel
+as_done:
+    ldp x29, x30, [sp], #0x70
     ret
 """
 
@@ -1271,7 +1489,7 @@ xg_tick:
     str w10, [x27, #%d]
     mov w0, w9                          // old index
     mov w1, w10                         // new index
-    bl repaint_sel
+    bl animate_sel
     b xg_ret1
 
 xg_ret0:
