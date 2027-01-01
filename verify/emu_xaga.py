@@ -11,6 +11,9 @@ Runs three self-contained suites against a local xaga base image (never a device
                       2 MiB arena, 2 MiB block flipped to RO+X, slot_entry args.
   C. event plumbing-- dputc dispatcher (platform_dputc replay + slot callback),
                       reboot-ticket dispatcher (set_nonrst2 replay + EVT 6).
+  I. fastboot gate -- L0 forced-fastboot gate hooked at mt_boot_init's
+                      get_boot_mode() call: mode passthrough, crash catch,
+                      POLICY ticket / AUTO_BOOT channels, fail-closed paths.
 
 Usage:
     python verify/emu_xaga.py --img /path/to/lk-fix12-verified.img
@@ -1006,6 +1009,205 @@ def suite_fbboot(payload: bytes) -> list[str]:
     return failures
 
 
+# ------------------------------------------------------ suite I: L0 fastboot gate
+def suite_fbgate(payload: bytes) -> list[str]:
+    """L0 forced-fastboot gate: mode passthrough, crash catch, POLICY channels."""
+    failures: list[str] = []
+    log: list[tuple] = []
+    st = {
+        "mode": 0, "reason": 0, "open_ok": True, "read_len": 32,
+        "write_ret": 32, "exp_ok": 1, "exp_type": 0,
+        "wdt_ok": 1, "wdt_status": 0, "policy": b"",
+    }
+
+    # static: the hooked call site must really be a `bl` to BIN_FBGATE
+    want_hook = MX._enc_bl(MX.BIN_GET_BOOT_MODE_CALL, MX.BIN_FBGATE).hex()
+    got_hook = payload[MX.BIN_GET_BOOT_MODE_CALL:
+                       MX.BIN_GET_BOOT_MODE_CALL + 4].hex()
+    if got_hook != want_hook:
+        failures.append(f"gate: call site 0x{MX.BIN_GET_BOOT_MODE_CALL:X} is "
+                        f"{got_hook}, want {want_hook}")
+    if MX.BIN_FBGATE + 0x600 > MX.BIN_GUARD_LOG:
+        failures.append("gate: cave A overlap with guard_log")
+
+    uc = _new_uc(payload)
+
+    def hook(u, address, size, _ud):
+        if address == ALIAS + MX.BIN_GET_BOOT_MODE:
+            log.append(("mode",))
+            u.reg_write(UC_ARM64_REG_X0, st["mode"])
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_BOOT_REASON:
+            log.append(("reason",))
+            u.reg_write(UC_ARM64_REG_X0, st["reason"])
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_MBOOT_EXP_TYPE:
+            out = u.reg_read(UC_ARM64_REG_X0)
+            u.mem_write(out, struct.pack("<I", st["exp_type"]))
+            log.append(("exp_type", st["exp_type"]))
+            u.reg_write(UC_ARM64_REG_X0, st["exp_ok"])
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_MBOOT_WDT_STATUS:
+            out = u.reg_read(UC_ARM64_REG_X0)
+            u.mem_write(out, struct.pack("<I", st["wdt_status"]))
+            log.append(("wdt_status", st["wdt_status"]))
+            u.reg_write(UC_ARM64_REG_X0, st["wdt_ok"])
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_BIO_OPEN_LABEL:
+            log.append(("open", _cstr(u, u.reg_read(UC_ARM64_REG_X0)).decode()))
+            u.reg_write(UC_ARM64_REG_X0, 0x42 if st["open_ok"] else 0)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_BIO_READ:
+            dev = u.reg_read(UC_ARM64_REG_X0)
+            buf = u.reg_read(UC_ARM64_REG_X1)
+            off = u.reg_read(UC_ARM64_REG_X2)
+            ln = u.reg_read(UC_ARM64_REG_X3)
+            n = min(ln, st["read_len"])
+            u.mem_write(buf, st["policy"][:n] + b"\x00" * (ln - n))
+            log.append(("read", dev, off, ln, n))
+            u.reg_write(UC_ARM64_REG_X0, n)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_BIO_WRITE:
+            dev = u.reg_read(UC_ARM64_REG_X0)
+            buf = u.reg_read(UC_ARM64_REG_X1)
+            off = u.reg_read(UC_ARM64_REG_X2)
+            ln = u.reg_read(UC_ARM64_REG_X3)
+            page = bytes(u.mem_read(buf, ln))
+            st["written"] = (dev, off, ln, page)
+            log.append(("write", dev, off, ln))
+            u.reg_write(UC_ARM64_REG_X0, st["write_ret"])
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_BIO_CLOSE:
+            log.append(("close", u.reg_read(UC_ARM64_REG_X0)))
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_CRC32:
+            init = u.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF
+            buf = u.reg_read(UC_ARM64_REG_X1)
+            ln = u.reg_read(UC_ARM64_REG_X2)
+            data = bytes(u.mem_read(buf, ln))
+            u.reg_write(UC_ARM64_REG_X0, zlib.crc32(data, init) & 0xFFFFFFFF)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
+    uc.hook_add(UC_HOOK_CODE, hook)
+
+    def call() -> tuple[int, int]:
+        uc.mem_write(ALIAS + MX.BIN_G_BOOT_MODE, b"\x00")
+        uc.reg_write(UC_ARM64_REG_SP, STACK - 0x100)
+        uc.reg_write(UC_ARM64_REG_LR, STACK - 0x1000)
+        uc.emu_start(ALIAS + MX.BIN_FBGATE, STACK - 0x1000, count=4000)
+        return (uc.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF,
+                uc.mem_read(ALIAS + MX.BIN_G_BOOT_MODE, 1)[0])
+
+    # 1. explicit fastboot mode -> passthrough, nothing read
+    log.clear(); st.update(mode=0x63, reason=0, open_ok=True)
+    if call() != (0x63, 0) or log != [("mode",)]:
+        failures.append(f"gate: mode 0x63 -> {call()} {log}")
+
+    # 2. stock non-normal modes are never overridden (META/FACTORY/RECOVERY/KPOC,
+    #    and every boot_menu_select() pick)
+    log.clear()
+    for m in (1, 2, 4, 7, 8, 0x21):
+        st.update(mode=m, reason=8)
+        rc = call()
+        if rc != (m, 0) or log != [("mode",)]:
+            failures.append(f"gate: mode {m} must pass through -> {rc} {log}")
+            break
+        log.clear()
+
+    # 3. NORMAL_BOOT + hardware crash reasons -> fastboot (no POLICY read)
+    for rs in (3, 9, 10, 33):
+        log.clear(); st.update(mode=0, reason=rs)
+        if call() != (0x63, 0x63) or ("open", "lk_a") in log:
+            failures.append(f"gate: boot reason {rs} -> {call()} {log}")
+            break
+
+    # 4. reason 4 counts only with a non-zero exp_type / wdt_status
+    log.clear(); st.update(mode=0, reason=4, exp_ok=1, exp_type=0x70000000,
+                           wdt_ok=1, wdt_status=0)
+    if call() != (0x63, 0x63) or ("reason",) not in log:
+        failures.append(f"gate: reason 4 + exp_type -> {call()} {log}")
+    log.clear(); st.update(mode=0, reason=4, exp_ok=1, exp_type=0,
+                           wdt_ok=1, wdt_status=0x10)
+    if call() != (0x63, 0x63):
+        failures.append(f"gate: reason 4 + wdt_status -> {call()} {log}")
+    # 4-bis: plain software reboot (both zero) falls through to POLICY
+    log.clear(); st.update(mode=0, reason=4, exp_ok=1, exp_type=0,
+                           wdt_ok=1, wdt_status=0,
+                           policy=encode_policy(flags=0x2, boot_ticket=0))
+    if call() != (0, 0) or ("open", "lk_a") not in log:
+        failures.append(f"gate: reason 4 clean must reach POLICY -> {call()} {log}")
+    # un-initialised mboot params (getter returns 0) must not force fastboot
+    log.clear(); st.update(mode=0, reason=4, exp_ok=0, exp_type=0x70000000,
+                           wdt_ok=0, wdt_status=0x10)
+    if call() != (0, 0):
+        failures.append(f"gate: reason 4 with un-inited mboot -> {call()} {log}")
+
+    # 5. fail-closed POLICY paths
+    log.clear(); st.update(mode=0, reason=1, open_ok=False)
+    if call() != (0x63, 0x63):
+        failures.append(f"gate: work slot open fail -> {call()}")
+    good = encode_policy(flags=0x2, boot_ticket=0)
+    log.clear(); st.update(open_ok=True, read_len=16, policy=good + b"\x00" * 16)
+    rc = call()
+    if rc != (0x63, 0x63) or ("close", 0x42) not in log:
+        failures.append(f"gate: short POLICY read -> {rc} {log}")
+    st.update(read_len=32)
+    for label, blob in (
+        ("magic", b"XXXX" + good[4:]),
+        ("version", good[:4] + struct.pack("<I", 2) + good[8:]),
+        ("crc", good[:0x1C] + struct.pack("<I", 0xDEADBEEF)),
+    ):
+        log.clear(); st.update(policy=blob)
+        rc = call()
+        if rc != (0x63, 0x63):
+            failures.append(f"gate: bad POLICY {label} -> {rc}")
+    # valid POLICY, no ticket, AUTO_BOOT clear -> fastboot
+    log.clear(); st.update(policy=encode_policy(flags=0x301, boot_ticket=0))
+    if call() != (0x63, 0x63):
+        failures.append(f"gate: no ticket + no AUTO_BOOT -> {call()}")
+
+    # 6. Channel A: ticket consumed, page written back with a fresh CRC32
+    log.clear(); st.update(policy=encode_policy(flags=0x2, boot_ticket=5),
+                           write_ret=32)
+    rc = call()
+    dev, off, ln, page = st.get("written", (0, 0, 0, b""))
+    if rc != (0, 0) or off != MX.POLICY_OFF or ln != 32:
+        failures.append(f"gate: ticket=5 -> {rc} write=({off:#x},{ln})")
+    elif page != encode_policy(flags=0x2, boot_ticket=4):
+        failures.append(f"gate: ticket page not persisted: {page.hex()}")
+    elif ("close", 0x42) not in log:
+        failures.append("gate: ticket path must close the work slot")
+    st.update(write_ret=32)
+    # last ticket still boots, and boots to 0
+    log.clear(); st.update(policy=encode_policy(flags=0x301, boot_ticket=1))
+    rc = call()
+    if rc != (0, 0) or st.get("written", (0, 0, 0, b""))[3] != \
+            encode_policy(flags=0x301, boot_ticket=0):
+        failures.append(f"gate: ticket=1 -> {rc} {st.get('written')}")
+
+    # 7. a ticket that cannot be torn -> fastboot (never boot what we cannot mark)
+    log.clear(); st.update(policy=encode_policy(flags=0x2, boot_ticket=5),
+                           write_ret=16)
+    if call() != (0x63, 0x63):
+        failures.append(f"gate: short ticket write -> {call()}")
+    st.update(write_ret=32)
+
+    # 8. Channel B: AUTO_BOOT with no ticket -> boot, nothing written
+    log.clear(); st.update(policy=encode_policy(flags=0x302, boot_ticket=0))
+    st["written"] = None
+    rc = call()
+    if rc != (0, 0) or st["written"] is not None:
+        failures.append(f"gate: AUTO_BOOT -> {rc} written={st['written']}")
+
+    # 9. the work-slot label and the POLICY offset/len the gate actually asks for
+    if ("read", 0x42, MX.POLICY_OFF, 32, 32) not in log:
+        failures.append(f"gate: POLICY read args wrong: {log}")
+
+    print(f"[{'PASS' if not failures else 'FAIL'}] suite I: L0 forced-fastboot "
+          f"gate (27 cases)")
+    return failures
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="xaga mirror offline emulation checks")
     ap.add_argument("--img", default=os.environ.get("LK_FORGE_XAGA_IMG", ""),
@@ -1018,14 +1220,15 @@ def main(argv: list[str] | None = None) -> int:
     failures = (suite_guard(payload) + suite_loader(payload)
                 + suite_events(payload) + suite_stg1(payload)
                 + suite_menu(payload) + suite_banner(payload)
-                + suite_fetch(payload) + suite_fbboot(payload))
+                + suite_fetch(payload) + suite_fbboot(payload)
+                + suite_fbgate(payload))
     if failures:
         for f in failures:
             print("  FAIL:", f)
         print(f"RESULT: FAIL ({len(failures)} issue(s))")
         return 1
     print("RESULT: PASS (xaga mirror: guard 10 + loader 4 + events 7 + stg1 8 "
-          "+ menu 7 + banner 3 + fetch 17 + boot 4)")
+          "+ menu 7 + banner 3 + fetch 17 + boot 4 + gate 27)")
     return 0
 
 

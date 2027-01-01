@@ -83,6 +83,14 @@ listed should be treated as unported):
 > xaga's stock LK boots through `mt_boot -> boot_linux_fdt` and ships no UEFI
 > loader; its RAM `fastboot boot` also needs no AVB footer synthesis, because
 > verification errors are already tolerated in the Orange-State boot state.
+> xaga's forced-fastboot gate hooks the `bl get_boot_mode` call inside `mt_boot_init`: an
+> abnormal reset (`platform_get_boot_reason()` 3/9/10/33, or 4 with a non-zero
+> `exp_type`/`wdt_status`) goes straight to fastboot; otherwise only a `POLICY` with
+> `boot_ticket > 0` or `FLAG_AUTO_BOOT` (bit1) lets the boot proceed, everything else lands
+> in fastboot. Stock META/FACTORY/RECOVERY/KPOC and every boot-menu pick (non-zero
+> `boot_mode`) are never overridden. xaga has no Z8-style `BCAB` `misc` channel, so
+> `AUTO_BOOT` is a permanent pass with no tries counter -- use one-shot `boot_ticket`
+> values to catch a boot loop.
 > A feature can exist on one device and not on another -- read the table instead
 > of assuming the Z8 feature set carries over.
 

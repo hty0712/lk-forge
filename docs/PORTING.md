@@ -169,7 +169,10 @@ python scripts/port_wizard.py scan \
 2. Fastboot logo draw site -> dispatch `EVT_FASTBOOT_LOGO`.
 3. Fastboot keypad poll loop -> dispatch `EVT_FASTBOOT_TICK` for menu navigation.
 4. `platform_dputc` / early console output -> forward live startup logs.
-5. `smart_fbgate` before `notify_boot_linux` -> crash detection and forced fastboot gate.
+5. `smart_fbgate` before `notify_boot_linux` -> crash detection and forced fastboot gate
+   (Z8 hooks the `notify_*` decision site directly; xaga hooks the `bl get_boot_mode` call inside
+   `mt_boot_init`, and the gate returns the final `boot_mode`: `0x63` -> fastboot, `0` -> boot Linux,
+   any non-zero stock mode is passed straight through).
 6. Fastboot command registration -> attach the 84-byte `fb_boot_dispatch` stub for `EVT_FASTBOOT_BOOT`.
 
 Minimal `[[patch]]` entry format:
@@ -302,6 +305,7 @@ python scripts/diag_expdb.py --serial <SERIAL>
 | Full-partition readback differs by ~373 B after cold boot | LK writes runtime `FKU1` / `BVK1` verification records to `file 0x606000..0x608000` during boot | Exclude `file 0x606000..0x608000` when diffing a full partition dump, or compare only `0x0..len(lk-forged.img)` |
 | `expdb` stops updating or only shows old crashes | MTK `PL_LOG_STORE` pauses log writes after **10 consecutive boots (`0xa`)** without entering Android; `expdb` is also a 2 MiB wrap-around ring buffer | Boot stock Android once with stock `boot.img` to reset the 10-boot counter; run `fastboot erase expdb` before key tests |
 | `FALLBACK_RO` / `PRELOADER_RO` missing in Boot Config | Mirror was built with `write_guard = false` / `--no-write-guard`, setting `CAP_WRITE_GUARD = 0` so the UI hides those toggles | Expected behavior; set `[features].write_guard = true` and rebuild/reflash the mirror if you want on-device write-guard switches |
+| Device lands in fastboot on every reboot after flashing an image with the forced-fastboot gate | `POLICY` has `boot_ticket == 0` and `FLAG_AUTO_BOOT` (bit1) clear -- the gate is fail-closed | `python scripts/slot_ctl.py --serial <SN> policy --enable --autoboot on` (permanent pass) or `--ticket 1` (one-shot pass) |
 | Still shows Classic ABL or stock Logo after installing Aurora | `POLICY@0x7F0000` is disabled/corrupt (falls back to stock), or `ambient_assets.amba@0x720000` is missing/corrupt (falls back to Classic) | Re-run `slot_ctl.py install-fbui --style ambient` (writes both `SLTX` and assets) followed by `slot_ctl.py policy --enable` |
 | Flashing rejected due to `fastbootd` or `--disable-verification` | Mirrors must only be flashed in native bootloader fastboot without disabling verification | Run `fastboot reboot-bootloader` and drop `--disable-verification` |
 | `oem stg1` / `diag_expdb.py` / `fastboot boot` fail on a stock device | Those commands are LK-Forge mirror extensions, not stock LK features | Complete Steps 1–3 offline, flash the mirror to your work slot, and cold-boot into LK-Forge first |

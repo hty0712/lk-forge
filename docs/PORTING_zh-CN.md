@@ -167,6 +167,8 @@ python scripts/port_wizard.py scan \
 3. Fastboot 按键轮询循环 → 触发 `EVT_FASTBOOT_TICK` 驱动菜单导航。
 4. `platform_dputc` / 早启日志输出点 → 实时转发启动日志。
 5. `notify_boot_linux` 之前的 `smart_fbgate` → 异常复位拦截与安全门判定。
+   （Z8 直接在 `notify_*` 决策点挂 `bl`；xaga 挂 `mt_boot_init` 里 `bl get_boot_mode` 的调用点，
+   由本门返回最终 `boot_mode`：`0x63` 进 fastboot、`0` 走系统，非 0 的原厂模式一律原样透传。）
 6. Fastboot 命令注册点 → 挂接 84 字节 `fb_boot_dispatch` 转发桩，进入 `EVT_FASTBOOT_BOOT`。
 
 每条 `[[patch]]` 的最小写法：
@@ -299,6 +301,7 @@ python scripts/diag_expdb.py --serial <SERIAL>
 | 冷启动后全分区回读与原产物差约几百字节 | LK 开机验签会向自身分区 `file 0x606000..0x608000` 写入运行期记录环（`FKU1` / `BVK1`） | 全分区回读比对时排除 `file 0x606000..0x608000`，或仅比对镜区本身的长度范围 |
 | `expdb` 日志不再更新，或只看到很久之前的旧崩溃 | MTK `PL_LOG_STORE` 在连续 **10 次（`0xa`）**未正常进安卓后会暂停落盘；且 `expdb` 是 2 MiB 环形缓冲会发生绕回 | 用原厂 `boot.img` 正常启动进一次安卓即可重置 10 次计数；关键实验前先执行 `fastboot erase expdb` |
 | 菜单 Boot Config 中看不到 `FALLBACK_RO` / `PRELOADER_RO` 开关 | 构建镜区时关闭了写保护（`write_guard = false` 或 `--no-write-guard`），`CAP_WRITE_GUARD = 0` 使界面自动隐藏了这两个开关 | 属于预期防呆行为；若需开启，将 `[features].write_guard` 设为 `true` 并重编刷入镜区 |
+| 刷了带强制 fastboot 门的镜区后，每次重启都落 fastboot | `POLICY` 里 `boot_ticket == 0` 且未置 `FLAG_AUTO_BOOT`(bit1) —— 门是 fail-closed 的 | 用 `python scripts/slot_ctl.py --serial <SN> policy --enable --autoboot on`（永久放行）或 `--ticket 1`（一次性放行） |
 | 安装 Deep Space Aurora 后仍显示 Classic ABL 或原厂 Logo | `POLICY@0x7F0000` 未启用或校验失败（回退原厂），或 `ambient_assets.amba@0x720000` 缺失/损坏（自动回退 Classic） | 重新执行 `slot_ctl.py install-fbui --style ambient`（同步写入 `SLTX` 与主题资源）并执行 `slot_ctl.py policy --enable` |
 | 刷写被拒绝，提示不能在 `fastbootd` 或禁止 `--disable-verification` | 镜区只能在原生 bootloader fastboot 刷写，且严禁关闭校验 | 运行 `fastboot reboot-bootloader` 回到原生 bootloader，并去掉 `--disable-verification` |
 | 在尚未适配的原厂机上运行 `oem stg1` / `diag_expdb.py` / `fastboot boot` 报错 | 这些命令均由 LK-Forge 镜区提供，原厂 LK 并不支持 | 先完成 Step 1–3 离线构建与仿真，将镜区刷入工作槽并冷启动进入 LK-Forge 后再调用 |

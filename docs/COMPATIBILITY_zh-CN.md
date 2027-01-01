@@ -77,10 +77,16 @@ BootROM -> Preloader (BL2) -> Little Kernel (LK) -> Linux / Fastboot
 | 机型 | 平台 / LK | Profile | 已验证能力 |
 |---|---|---|---|
 | **iQOO Z8** | MT6896 · ARM64 LK2 · A/B | `profiles/devices/vivo/iqoo-z8/fw/os5-v24.toml` | L0–L3 全套：写守卫、`oem stg1` + SLTX、`fetch:` 回读、Classic ABL / Deep Space Aurora 槽区、RAM `fastboot boot`、`.efi` UEFI 交棒 |
-| **小米 xaga**（Redmi Note 11T Pro） | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | 写守卫 + `expdb` 日志、`oem stg1` + SLTX、开机菜单 `fbui_xaga` 槽区（含 early/警示屏角标）、`fetch:` 回读、RAM `fastboot boot`（走 `AvbOps->get_preloaded_partition`）；**无 UEFI 栈，不支持 `.efi` 交棒** |
+| **小米 xaga**（Redmi Note 11T Pro） | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | 写守卫 + `expdb` 日志、**L0 强制 fastboot 门**（`mt_boot_init` 的 `get_boot_mode()` 决策点，fail-closed）、`oem stg1` + SLTX、开机菜单 `fbui_xaga` 槽区（含 early/警示屏角标）、`fetch:` 回读、RAM `fastboot boot`（走 `AvbOps->get_preloaded_partition`）；**无 UEFI 栈，不支持 `.efi` 交棒** |
 
 > xaga 的原厂 LK 走 `mt_boot → boot_linux_fdt`，镜像里没有 UEFI 加载器；它的 RAM
 > `fastboot boot` 也不需要合成 AVB 尾（机器处于 Orange-State 启动态时校验错误已被容忍）。
+> xaga 的强制 fastboot 门挂在 `mt_boot_init` 里 `bl get_boot_mode` 的调用点：异常复位
+> （`platform_get_boot_reason()` 3/9/10/33，或 4 且 `exp_type`/`wdt_status` 非零）直接落
+> fastboot；否则只有 `POLICY` 里 `boot_ticket > 0` 或置了 `FLAG_AUTO_BOOT`(bit1) 才放行去
+> 系统，其余一律落 fastboot。原厂的 META/FACTORY/RECOVERY/KPOC 与开机菜单选择（非 0
+> `boot_mode`）永不被覆盖；xaga 没有 Z8 的 `BCAB` `misc` 通道，所以 `AUTO_BOOT` 是永久
+> 放行、没有重试计数，要防启动环就用一次性 `boot_ticket`。
 > 同一份代码在不同机型上的能力可以不同，请按表判断，切勿把 Z8 的产物或功能预期直接套到别的机子上。
 
 - **其他 MediaTek ARM64 机型**：需要使用内置移植向导，结合你自己的原厂镜像逐步定位符号和空洞。

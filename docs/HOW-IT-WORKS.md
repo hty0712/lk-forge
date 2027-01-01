@@ -76,7 +76,7 @@ This split gives you three concrete advantages:
 
 1. **Minimal, stable mirror**: Complex features stay out of the LK binary. The mirror turns key boot milestones into 8 standard events (`EVT_*`) and exposes display, block I/O, keypad, logging, and memory primitives through the frozen 26-entry `L1ApiTable`.
 2. **Fail-closed by default**: The loader validates the 32-byte `POLICY` page (magic, version, CRC32) and the `SLTX` container (header and body CRC32). If the slot is disabled or corrupted, the mirror falls back cleanly to stock LK behavior.
-3. **Crash safety + dual-slot net**: `smart_fbgate` inspects reset status before jumping into Linux. Paired with an untouched stock fallback slot (recommended default: `lk_b` fallback, `lk_a` work), a failed experiment still leaves a safe route back to native fastboot and `expdb` crash logs.
+3. **Crash safety + dual-slot net**: `smart_fbgate` inspects reset status before jumping into Linux (on xaga the same decision hangs off the `get_boot_mode()` call inside `mt_boot_init`: an abnormal reset, or a `POLICY` with neither a boot ticket nor `AUTO_BOOT`, lands in fastboot). Paired with an untouched stock fallback slot (recommended default: `lk_b` fallback, `lk_a` work), a failed experiment still leaves a safe route back to native fastboot and `expdb` crash logs.
 
 ---
 

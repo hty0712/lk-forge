@@ -24,6 +24,10 @@ What this module emits (mirror = 镜区, zero business logic):
      inside __debug_stdio_write).
   5. reboot ticket dispatcher @ bin 0x869C4 (hooks `bl mtk_wdt_set_restart_reason(2)`
      inside cmd_reboot_recovery_common) -> EVT_ISSUE_TICKET.
+  6. L0 forced-fastboot gate @ bin 0x800 (hooks `bl get_boot_mode` inside
+     `mt_boot_init`, bin 0xC9D8): crash catch + POLICY ticket / AUTO_BOOT
+     channels, fail-closed into fastboot.  Stock non-zero boot modes (META,
+     FACTORY, RECOVERY, KPOC, boot-menu picks) pass through untouched.
 
 Stage B1 intentionally does NOT wire the logo / tick (fastboot menu) entries, the
 `oem stg1` hot-update command, `fetch:` readback or RAM `fastboot boot`: those need
@@ -56,6 +60,8 @@ BIN_API_TBL = 0x00490            # 0x490..0x560 (208 B, 8-byte aligned)
 BIN_LOADER = 0x00560             # 0x560..0xF00 (2464 B max)
 LOADER_MAX = 0x00F00 - BIN_LOADER
 BIN_GUARD_LOG = 0x00F00          # 0xF00..0x1000 (256 B max): guard_puts helper
+BIN_FBGATE = 0x00800             # 0x800..0xF00: L0 forced-fastboot gate
+FBGATE_MAX = 0x00F00 - BIN_FBGATE
 BIN_DEBUG_WRITE = 0x84800        # __debug_stdio_write(fp, buf, len): print callbacks (log_store->expdb) + dputc
 BIN_DPUTC = 0x8691C              # 0x8691C..0x86B00 (484 B max): dputc + banner dispatch
 DPUTC_MAX = 0x86B00 - BIN_DPUTC
@@ -101,6 +107,9 @@ BIN_MENU_UPD1_CALL = 0x0B4C4     # boot_menu_select: bl update_menu(sel) after k
 BIN_MENU_UPD2_CALL = 0x0B4E0     # boot_menu_select: bl update_menu(sel) after key
 BIN_MENU_UPD3_CALL = 0x0B544     # boot_menu_select: bl update_menu(0) on wrap-around
 BIN_DETECT_KEY = 0x21720         # detect_key(enum key_index)
+BIN_GET_BOOT_MODE_CALL = 0x0C9D8 # mt_boot_init: bl get_boot_mode (decision input)
+BIN_GET_BOOT_MODE = 0x0AEE0      # get_boot_mode(void) -> g_boot_mode byte
+BIN_G_BOOT_MODE = 0x0F325C       # g_boot_mode (1 B, .bss)
 BIN_ORANGE_WDT_CALL = 0x51730    # Orange-State boot warning: bl wdt kick, just before the 5 s delay
 BIN_WDT_KICK = 0x399E0           # mtk_wdt kick helper used by the warning screens
 
@@ -124,6 +133,9 @@ BIN_CUR_TIME = 0x0E900           # current_time()
 BIN_VIDEO_PUTC = 0x391E0         # video_putc(char)
 BIN_VIDEO_CLS = 0x394C0          # video_clear_screen()
 BIN_CRC32 = 0x52AE0              # crc32(crc, buf, len)
+BIN_BOOT_REASON = 0x02BC0        # platform_get_boot_reason(void) -> w0
+BIN_MBOOT_EXP_TYPE = 0x169C0     # mboot_params_get_exp_type(u32 *out) -> 1 ok
+BIN_MBOOT_WDT_STATUS = 0x16980   # mboot_params_get_wdt_status(u32 *out) -> 1 ok
 BIN_STRNCMP = 0x6B4E0            # strncmp(a, b, n)
 BIN_FASTBOOT_REG = 0x056A0       # fastboot_register(name, fn, ...)
 BIN_FASTBOOT_PUBLISH = 0x05780   # fastboot_publish(name, value)
@@ -1133,6 +1145,168 @@ s_fbb_bad: .asciz "LKF: boot bad image"
     return blob
 
 
+def build_fbgate(work_slot: str = DEFAULT_WORK_SLOT) -> bytes:
+    """Assemble the L0 forced-fastboot gate at bin@BIN_FBGATE.
+
+    Hooked in place of `bl get_boot_mode` inside `mt_boot_init` (bin 0xC9D8), so
+    the caller's `and w0,#0xff; cmp w0,#0x63; b.eq notify_enter_fastboot` decides
+    with what we return.  Decision chain (fail-closed into fastboot):
+
+      a) boot_mode == 0x63 (FASTBOOT_BOOT)  -> unchanged;
+      b) any other non-zero boot_mode       -> unchanged.  META(1) / RECOVERY(2)
+         / FACTORY(4) / ALARM(7) / KPOC(8) and every `boot_menu_select()` choice
+         are stock entry points (key combos, pl_mode, boot menu) and are never
+         overridden;
+      c) boot_mode == NORMAL_BOOT(0):
+         1. hardware crash catch -- platform_get_boot_reason() in
+            {3 BR_WDT, 9 BR_WDT_SW, 10 BR_WDT_HW, 33 BR_REBOOT_EXCEPTION} ->
+            fastboot; reason 4 (BR_WDT_BY_PASS_PWK) counts only when
+            mboot_params_get_exp_type() or mboot_params_get_wdt_status() is
+            non-zero (a plain software reboot leaves both 0);
+         2. POLICY @ work_slot:0x7F0000 (32 B, magic "PLCY" + version 1 + IEEE
+            CRC32 over bytes[0:0x1C]); unreadable/invalid -> fastboot;
+              * Channel A: boot_ticket (u32 @+0x10) > 0 -> decrement, recompute
+                the CRC32, write the page back; a short write means the ticket
+                could not be torn -> fastboot, otherwise boot;
+              * Channel B: FLAG_AUTO_BOOT (bit1 of flags @+0x08) -> boot.  xaga
+                has no Z8-style BCAB misc metadata, so AUTO_BOOT is permanent
+                (no tries counter); leave it clear and hand out tickets when a
+                crash loop must be caught;
+         3. default -> fastboot.
+
+    On the fastboot path the forced mode is also stored into g_boot_mode so
+    later readers of get_boot_mode() agree with what we booted.
+    """
+    work_slot = normalize_slot(work_slot)
+    src = f"""
+    stp x29, x30, [sp, #-0x80]!
+    mov x29, sp
+    stp x19, x20, [sp, #0x10]
+    stp x21, x22, [sp, #0x20]
+
+    bl  #{ALIAS + BIN_GET_BOOT_MODE}
+    and w21, w0, #0xFF
+    cmp w21, #0x63
+    b.eq gate_ret
+    cbnz w21, gate_ret                 // META/RECOVERY/FACTORY/ALARM/KPOC and
+                                       // boot-menu picks: stock decision stands
+
+    // ---- 1) hardware crash catch ----
+    bl  #{ALIAS + BIN_BOOT_REASON}
+    cmp w0, #3
+    b.eq gate_fb
+    cmp w0, #9
+    b.eq gate_fb
+    cmp w0, #10
+    b.eq gate_fb
+    cmp w0, #33
+    b.eq gate_fb
+    cmp w0, #4
+    b.ne gate_policy
+    str wzr, [sp, #0x40]
+    add x0, sp, #0x40
+    bl  #{ALIAS + BIN_MBOOT_EXP_TYPE}
+    cbz w0, gate_policy
+    ldr w8, [sp, #0x40]
+    cbnz w8, gate_fb
+    str wzr, [sp, #0x40]
+    add x0, sp, #0x40
+    bl  #{ALIAS + BIN_MBOOT_WDT_STATUS}
+    cbz w0, gate_policy
+    ldr w8, [sp, #0x40]
+    cbnz w8, gate_fb
+
+    // ---- 2) POLICY @ work_slot:0x7F0000 ----
+gate_policy:
+    adr x0, s_slot
+    bl  #{ALIAS + BIN_BIO_OPEN_LABEL}
+    cbz x0, gate_fb
+    mov x19, x0
+
+    mov x0, x19
+    add x1, sp, #0x40
+    movz w2, #0x7F, lsl #16
+    mov w3, #32
+    bl  #{ALIAS + BIN_BIO_READ}
+    cmp w0, #32
+    b.ne gate_close_fb
+
+    ldr w8, [sp, #0x40]                // magic "PLCY"
+    movz w9, #0x4C50
+    movk w9, #0x5943, lsl #16
+    cmp w8, w9
+    b.ne gate_close_fb
+    ldr w8, [sp, #0x44]                // version == 1
+    cmp w8, #1
+    b.ne gate_close_fb
+    mov w0, #0
+    add x1, sp, #0x40
+    mov w2, #0x1C
+    bl  #{ALIAS + BIN_CRC32}
+    ldr w9, [sp, #0x5C]
+    cmp w0, w9
+    b.ne gate_close_fb
+
+    // Channel A: one-shot boot ticket
+    ldr w20, [sp, #0x50]
+    cbz w20, gate_check_auto
+    sub w20, w20, #1
+    str w20, [sp, #0x50]
+    mov w0, #0
+    add x1, sp, #0x40
+    mov w2, #0x1C
+    bl  #{ALIAS + BIN_CRC32}
+    str w0, [sp, #0x5C]
+    mov x0, x19
+    add x1, sp, #0x40
+    movz w2, #0x7F, lsl #16
+    mov w3, #32
+    bl  #{ALIAS + BIN_BIO_WRITE}
+    mov w22, w0
+    mov x0, x19
+    bl  #{ALIAS + BIN_BIO_CLOSE}
+    cmp w22, #32
+    b.ne gate_fb                       // ticket could not be torn -> fastboot
+    b   gate_ret                       // boot this once
+
+    // Channel B: FLAG_AUTO_BOOT (bit1) -> boot
+gate_check_auto:
+    ldr w20, [sp, #0x48]
+    mov x0, x19
+    bl  #{ALIAS + BIN_BIO_CLOSE}
+    tst w20, #2
+    b.eq gate_fb
+
+gate_ret:
+    mov w0, w21
+    ldp x21, x22, [sp, #0x20]
+    ldp x19, x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x80
+    ret
+
+gate_close_fb:
+    mov x0, x19
+    bl  #{ALIAS + BIN_BIO_CLOSE}
+gate_fb:
+    mov w21, #0x63
+    {_mov64("x9", ALIAS + BIN_G_BOOT_MODE)}
+    mov w8, #0x63
+    strb w8, [x9]
+    b   gate_ret
+
+    .balign 4
+s_slot: .asciz "{work_slot}"
+    .balign 4
+"""
+    enc, _ = _KS.asm(src, addr=ALIAS + BIN_FBGATE)
+    if enc is None:
+        raise RuntimeError("failed to assemble fbgate")
+    blob = bytes(enc)
+    if len(blob) > FBGATE_MAX:
+        raise ValueError(f"fbgate {len(blob)} B > {FBGATE_MAX} B")
+    return blob
+
+
 def build_fetch() -> bytes:
     """Assemble the `fetch:` partition readback handler at bin@BIN_FETCH.
 
@@ -1474,6 +1648,17 @@ def emit_all_xaga_patches(
         "write": menu_blob.hex(),
     }
     fbboot_blob = build_fbboot_hook(slot_dispatch_bin, BIN_FBOOT)
+    fbgate_blob = build_fbgate(work_slot=work_slot)
+    out["fbgate_0x800"] = {
+        "body_off": BIN_FBGATE,
+        "expect": bytes(len(fbgate_blob)).hex(),
+        "write": fbgate_blob.hex(),
+    }
+    out["fbgate_hook"] = {
+        "body_off": BIN_GET_BOOT_MODE_CALL,
+        "expect": _enc_bl(BIN_GET_BOOT_MODE_CALL, BIN_GET_BOOT_MODE).hex(),
+        "write": _enc_bl(BIN_GET_BOOT_MODE_CALL, BIN_FBGATE).hex(),
+    }
     out["fbboot_hook_0x2100"] = {
         "body_off": BIN_FBOOT,
         "expect": bytes(len(fbboot_blob)).hex(),
