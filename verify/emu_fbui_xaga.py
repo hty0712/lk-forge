@@ -195,6 +195,7 @@ class Emu:
         )
         self.disp_calls = 0
         self.disp_trace: list[tuple[int, ...]] = []      # probed pixels per disp
+        self.disp_white: list[int] = []                  # C_SEL_TEXT hits per disp
         self.disp_points: tuple[tuple[int, int], ...] = ()
         self.now_ms = 0                                  # fake current_time()
         self.memalign_calls: list[tuple[int, int]] = []
@@ -256,6 +257,7 @@ class Emu:
                         struct.unpack_from("<I", fb, (y * WIDTH + x) * 4)[0]
                         for x, y in self.disp_points
                     ))
+                    self.disp_white.append(fb.count(struct.pack("<I", C_SEL_TEXT)))
                 u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
 
         def on_cur_time(u, address, size, _ud):
@@ -424,9 +426,15 @@ class Emu:
         return ret, out_ptr, out_num
 
     def trace_disp(self, points: tuple[tuple[int, int], ...]) -> None:
-        """Probe `points` at every disp_update; results land in disp_trace."""
+        """Probe `points` at every disp_update; results land in disp_trace.
+
+        When points are given, every disp_update also records how many bytes of
+        the highlighted-label colour are on screen (disp_white), which is how
+        the animation proves that no bright text ever travels across the menu.
+        """
         self.disp_points = tuple(points)
         self.disp_trace = []
+        self.disp_white = []
 
     def px(self, x: int, y: int) -> int:
         off = (y * WIDTH + x) * 4
@@ -647,12 +655,34 @@ def main() -> int:
     r0 = rows3[0][1]
     r1 = rows3[1][1]
     x_in = (WIDTH >> 4) + 8
-    emu.trace_disp(((x_in, r0), (x_in, (r0 + r1) // 2), (x_in, r1)))
+    # one lit glyph pixel from each endpoint row's label: the slide must leave
+    # both untouched (the capsule passes BEHIND the text, letters never move).
+    # Row 0 is the currently selected one, so it samples its C_SEL_TEXT label;
+    # row 1 is static and samples C_TEXT.
+    glyph = []
+    ink = (C_SEL_TEXT, C_TEXT)
+    for i, pt in enumerate((rows3[0], rows3[1])):
+        band_top = pt[1] - (HEIGHT >> 4) // 2 + 60
+        found = None
+        for y in range(band_top, band_top + 32):
+            for x in range(WIDTH >> 4, WIDTH - (WIDTH >> 4)):
+                if emu.px(x, y) == ink[i]:
+                    found = (x, y)
+                    break
+            if found:
+                break
+        if found is None:
+            failures.append(f"no label glyph pixel found near row y={pt[1]}")
+            found = (x_in, band_top)
+        glyph.append(found)
+    pts = ((x_in, r0), (x_in, (r0 + r1) // 2), (x_in, r1), glyph[0], glyph[1])
+    emu.trace_disp(pts)
     t_ms = emu.now_ms
     bg_before = emu.count(C_BG)
     if emu.call(3, 1) != 1:
         failures.append("animated sel 0 -> 1 must return 1")
     tr = list(emu.disp_trace)
+    white = list(emu.disp_white)
     emu.trace_disp(())
     if len(tr) != SEL_ANIM_FRAMES + 1:
         failures.append(
@@ -667,6 +697,26 @@ def main() -> int:
             failures.append(f"last frame must settle on the new row {tr[-1]}")
         if any(f[0] == C_SEL_BOX and f[2] == C_SEL_BOX for f in tr):
             failures.append("capsule must never cover both rows at once")
+        # the labels are static: no highlighted-label pixel on screen while the
+        # capsule travels, and both glyph probes keep their static colour
+        if any(n for n in white[:-1]):
+            failures.append(
+                f"highlighted label text drawn during the slide: {white[:-1]}"
+            )
+        if not white[-1]:
+            failures.append("settled frame must draw the highlighted label")
+        if any(f[3] != C_TEXT for f in tr[:-1]):
+            failures.append(
+                f"old row label changed during the slide (it must stay put): "
+                f"{[hex(v) for v in (f[3] for f in tr)]}"
+            )
+        if any(f[4] != C_TEXT for f in tr[:-1]):
+            failures.append(
+                f"new row label changed during the slide (it must stay put): "
+                f"{[hex(v) for v in (f[4] for f in tr)]}"
+            )
+        if tr[-1][3] != C_TEXT or tr[-1][4] != C_SEL_TEXT:
+            failures.append(f"settled labels wrong: {tr[-1][3]:#x}/{tr[-1][4]:#x}")
     spent = emu.now_ms - t_ms
     if spent < SEL_ANIM_MS * SEL_ANIM_FRAMES:
         failures.append(

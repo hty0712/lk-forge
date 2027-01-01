@@ -171,11 +171,14 @@ FOOTER_SCALE = 2
 BRAND_SCALE = 2
 
 # Highlight capsule slide animation (menu selection change).
-# SEL_ANIM_FRAMES frames, one per SEL_ANIM_MS milliseconds -> ~120 ms of travel.
-# Each frame repaints the two static rows, draws the capsule at the interpolated
-# y and issues exactly one disp_update (measured 2.2 ms on the xaga panel).
-SEL_ANIM_FRAMES = 8
-SEL_ANIM_MS = 15
+# SEL_ANIM_FRAMES frames, one per SEL_ANIM_MS milliseconds -> ~96 ms of travel
+# (16 ms = one 60 Hz panel refresh; 15 ms beat against the panel and made the
+# frames look smeared).  Only the capsule BOX moves: the labels stay put in
+# their own rows, so nothing bright ever travels across the screen -- drawing
+# the capsule's white label at intermediate y read as text ghosting on device.
+# Each frame issues exactly one disp_update (measured 2.2 ms on the xaga panel).
+SEL_ANIM_FRAMES = 6
+SEL_ANIM_MS = 16
 SEL_ANIM_SPINS = 200000
 
 
@@ -429,9 +432,12 @@ ly_zero:
     ret
 
 // ---------------------------------------------------------------------------
-// draw_row(w0 = stock item index, w1 = highlight 0/1)
-//   repaints ONE row (box + label); invalid entries are skipped.
-//   clobbers x0..x17.
+// draw_row(w0 = stock item index, w1 = mode)
+//   mode 0 = static row (box PAL_BOX + label PAL_TEXT)
+//   mode 1 = selected row (box PAL_SEL_BOX + label PAL_SEL_TEXT)
+//   mode 2 = label only (PAL_TEXT), used to keep text on top of the sliding
+//            capsule so the letters themselves never move.
+//   Invalid entries are skipped.  clobbers x0..x17.
 // ---------------------------------------------------------------------------
 draw_row:
     stp x29, x30, [sp, #-0x40]!
@@ -463,6 +469,9 @@ dr_ord_done:
     mul w0, w22, w13
     add w0, w10, w0                     // row y
     str w0, [sp, #0x38]
+    // mode 2 = label only (used to repaint text on top of the sliding capsule)
+    cmp w21, #2
+    b.eq dr_label
     // ---- box ----
     lsr w0, w24, #4                     // x = margin
     ldr w1, [sp, #0x38]                 // y
@@ -477,6 +486,7 @@ dr_bg_off:
 dr_bg_go:
     bl fill_rect
     // ---- label ----
+dr_label:
 {_entry_addr("x12", "w20")}
     ldr x0, [x12, #{MENU_LABEL_OFF}]
     cbz x0, dr_ret
@@ -494,7 +504,8 @@ dr_bg_go:
 {_entry_addr("x12", "w20")}
     ldr x2, [x12, #{MENU_LABEL_OFF}]
     mov w3, #{ITEM_SCALE}
-    cbz w21, dr_tx_off
+    cmp w21, #1
+    b.ne dr_tx_off
 {_color("w4", PAL_SEL_TEXT)}
     b dr_tx_go
 dr_tx_off:
@@ -704,7 +715,7 @@ as_rows:
     ldr w11, [sp, #0x60]
     cmp w10, w11
     b.ls as_rows
-    // ---- draw the capsule at the interpolated y ----
+    // ---- capsule BOX only (the label never travels) at the interpolated y ----
     ldr w1, [sp, #0x28]
     ldr w2, [sp, #0x20]
     sub w1, w1, w2
@@ -714,8 +725,21 @@ as_rows:
     sdiv w1, w1, w3
     add w0, w2, w1                      // interpolated capsule y
     str w0, [sp, #0x50]                 // remember for the next erase
-    ldr x1, [sp, #0x30]
+    mov x1, #0                          // no label: text stays in its own row
     bl draw_capsule
+    // ---- labels back on top so the capsule passes BEHIND the text ----
+    ldr w10, [sp, #0x58]
+    str w10, [sp, #0x68]
+as_lbl:
+    ldr w0, [sp, #0x68]
+    mov w1, #2
+    bl draw_row
+    ldr w10, [sp, #0x68]
+    add w10, w10, #1
+    str w10, [sp, #0x68]
+    ldr w11, [sp, #0x60]
+    cmp w10, w11
+    b.ls as_lbl
     mov w0, #0
     mov w1, #0
     mov w2, w24
