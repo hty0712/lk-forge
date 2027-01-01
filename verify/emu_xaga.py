@@ -451,10 +451,10 @@ def suite_stg1(payload: bytes) -> list[str]:
     regs = [e for e in log if e[0] == "reg"]
     pubs = [e for e in log if e[0] == "pub"]
     entry_off = None
-    if len(regs) != 4 or regs[0] != ("reg", "download:", 0x1111, 1, 0):
+    if len(regs) != 5 or regs[0] != ("reg", "download:", 0x1111, 1, 0):
         failures.append(f"stg1: registration replay -> {regs}")
     else:
-        if [r[1] for r in regs[1:]] != ["oem stg1", "stage:", "fetch:"]:
+        if [r[1] for r in regs[1:]] != ["oem stg1", "stage:", "fetch:", "boot"]:
             failures.append(f"stg1: registered prefixes -> {[r[1] for r in regs[1:]]}")
         if regs[2][2] != ALIAS + MX.BIN_CMD_DOWNLOAD:
             failures.append(f"stg1: stage: handler 0x{regs[2][2]:X} != cmd_download")
@@ -462,6 +462,10 @@ def suite_stg1(payload: bytes) -> list[str]:
             failures.append(f"stg1: oem stg1 must be (1, 1), got {regs[1][3:]}")
         if regs[3][2] != ALIAS + MX.BIN_FETCH:
             failures.append(f"stg1: fetch: handler 0x{regs[3][2]:X} != fetch_entry")
+        if regs[4][2] != ALIAS + MX.BIN_FBOOT:
+            failures.append(f"stg1: boot handler 0x{regs[4][2]:X} != fbboot_entry")
+        if regs[4][3:] != (1, 1):
+            failures.append(f"stg1: boot must be (1, 1), got {regs[4][3:]}")
         entry_off = regs[1][2] - ALIAS
     if pubs != [("pub", "max-fetch-size", "0xfff")]:
         failures.append(f"stg1: published vars -> {pubs}")
@@ -919,6 +923,89 @@ def suite_fetch(payload: bytes) -> list[str]:
     return failures
 
 
+def suite_fbboot(payload: bytes) -> list[str]:
+    """`boot` forwarding stub: slot gate, EVT_FASTBOOT_BOOT(5), cmd_continue."""
+    failures: list[str] = []
+    log: list[tuple] = []
+    state = {"slot_ret": 0}
+    slot_entry = ARENA + 0x10
+    dl = SCRATCH + 0x1000
+
+    uc = _new_uc(payload)
+    uc.mem_map(ARENA, 0x2000)
+
+    def hook(u, address, size, _ud):
+        if address == slot_entry:
+            arg = u.reg_read(UC_ARM64_REG_X4)
+            pair = struct.unpack("<QQ", bytes(u.mem_read(arg, 16)))
+            log.append(("slot", u.reg_read(UC_ARM64_REG_X3) & 0xFFFFFFFF,
+                        u.reg_read(UC_ARM64_REG_X0) - ARENA,
+                        u.reg_read(UC_ARM64_REG_X2) - ALIAS, pair))
+            u.reg_write(UC_ARM64_REG_X0, state["slot_ret"])
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_CMD_CONTINUE:
+            log.append(("continue", u.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF))
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_FASTBOOT_FAIL:
+            log.append(("fail", _cstr(u, u.reg_read(UC_ARM64_REG_X0)).decode()))
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_OKAY:
+            log.append(("okay", _cstr(u, u.reg_read(UC_ARM64_REG_X0)).decode()))
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
+    uc.hook_add(UC_HOOK_CODE, hook)
+
+    def set_ui(loaded: int, magic: bool = True):
+        ui = bytearray(0x48)
+        struct.pack_into("<I", ui, 0x00, loaded)
+        struct.pack_into("<Q", ui, 0x20, ARENA)
+        struct.pack_into("<Q", ui, 0x28, slot_entry)
+        struct.pack_into("<I", ui, 0x30, 0x40)
+        if magic:
+            struct.pack_into("<Q", ui, MX.UI_MAGIC_OFF, MX.UI_STATE_MAGIC)
+        uc.mem_write(MX.VA_UI_STATE, bytes(ui))
+
+    def call(dl_base: int, dl_size: int) -> int:
+        uc.reg_write(UC_ARM64_REG_X0, SCRATCH)          # arg (unused by the stub)
+        uc.reg_write(UC_ARM64_REG_X1, dl_base)
+        # dl_size is a C `unsigned int`: the caller leaves the upper half of x2
+        # undefined, so set it to garbage here and require the stub to clear it.
+        uc.reg_write(UC_ARM64_REG_X2, 0xDEAD000000000000 | dl_size)
+        uc.reg_write(UC_ARM64_REG_SP, STACK - 0x100)
+        uc.reg_write(UC_ARM64_REG_LR, STACK - 0x1000)
+        uc.emu_start(ALIAS + MX.BIN_FBOOT, STACK - 0x1000, count=4000)
+        return uc.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF
+
+    # 1. slot claims -> EVT5 with the (dl_base, dl_size) pair, then cmd_continue
+    log.clear(); state["slot_ret"] = 1; set_ui(1)
+    call(dl, 0x12345)
+    want_slot = ("slot", 5, 0, MX.BIN_API_TBL, (dl, 0x12345))
+    if log != [want_slot, ("continue", 1)]:
+        failures.append(f"boot: claim path -> {log}")
+
+    # 2. slot declines -> fastboot_fail, stock boot flow never starts
+    log.clear(); state["slot_ret"] = 0; set_ui(1)
+    call(dl, 0x12345)
+    if log != [("slot", 5, 0, MX.BIN_API_TBL, (dl, 0x12345)),
+               ("fail", "LKF: boot bad image")]:
+        failures.append(f"boot: decline path -> {log}")
+
+    # 3. slot loader not committed (loaded=2) -> fail, no dispatch at all
+    log.clear(); state["slot_ret"] = 1; set_ui(2)
+    call(dl, 0x12345)
+    if log != [("fail", "LKF: boot bad image")]:
+        failures.append(f"boot: loaded=2 must not dispatch -> {log}")
+
+    # 4. stale UI_STATE without the magic -> fail, no dispatch
+    log.clear(); state["slot_ret"] = 1; set_ui(1, magic=False)
+    call(dl, 0x12345)
+    if log != [("fail", "LKF: boot bad image")]:
+        failures.append(f"boot: bad magic must not dispatch -> {log}")
+
+    print(f"[{'PASS' if not failures else 'FAIL'}] suite H: boot RAM staging stub (4 cases)")
+    return failures
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="xaga mirror offline emulation checks")
     ap.add_argument("--img", default=os.environ.get("LK_FORGE_XAGA_IMG", ""),
@@ -931,14 +1018,14 @@ def main(argv: list[str] | None = None) -> int:
     failures = (suite_guard(payload) + suite_loader(payload)
                 + suite_events(payload) + suite_stg1(payload)
                 + suite_menu(payload) + suite_banner(payload)
-                + suite_fetch(payload))
+                + suite_fetch(payload) + suite_fbboot(payload))
     if failures:
         for f in failures:
             print("  FAIL:", f)
         print(f"RESULT: FAIL ({len(failures)} issue(s))")
         return 1
     print("RESULT: PASS (xaga mirror: guard 10 + loader 4 + events 7 + stg1 8 "
-          "+ menu 7 + banner 3 + fetch 17)")
+          "+ menu 7 + banner 3 + fetch 17 + boot 4)")
     return 0
 
 

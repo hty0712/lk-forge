@@ -79,6 +79,35 @@ typedef struct {
 
 ---
 
+## 2.5 Device Variant: xaga (MT6895, verified on hardware)
+
+The Xiaomi xaga (Redmi Note 11T Pro) LK2 boots through `mt_boot → boot_linux_fdt`
+and has no UEFI stack, so the AVB-footer synthesis / `bdev->read` redirect /
+`EFI1` mailbox design above does not apply there.  The xaga variant takes the
+minimal route:
+
+- The mirror (`core/mirror_xaga.py`) registers a `boot` forwarding stub; the
+  slot module (`core/fbui_xaga.py`) handles slot event 5.
+- The slot module copies the downloaded image into a `memalign` staging buffer
+  and zero-fills the tail up to the whole `boot_a` partition size (that is the
+  length libavb's `load_full_partition()` insists on).
+- It installs the callback into **`AvbOps->get_preloaded_partition`** (the
+  static `AvbOps ops` in `avb_hal.c` + 0x20, NULL in the stock image); every
+  other partition falls back to reading flash.
+- This device always boots in the Orange-State (open) state, so
+  `boot_vfy_policy() == 0` lets `avb_slot_verify()` tolerate verification
+  errors -- a custom `boot.img` needs no AVB footer.
+- The `PE/COFF .efi` branch does **not** exist on xaga (no UEFI loader in the
+  image).
+
+Stage breadcrumbs: the slot module writes `{u32 'XGB1', u32 id, u64 value}` to
+the work slot `@0x780000` (ids 1/2/3/4/5 = entered / stage size decided /
+allocated / copied+zeroed / installed, 6 = `preload` served, 0x11..0x13 =
+rejection reasons).  After a crash the last reached stage can be read straight
+from Android or fastboot, without relying on a paused or wrapped `expdb` ring.
+
+---
+
 ## 3. Usage & Verification
 
 ### Basic Usage

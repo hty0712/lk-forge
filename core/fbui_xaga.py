@@ -40,9 +40,14 @@ from core.font8x16 import FONT_8X16, FONT_FIRST, FONT_H, FONT_LAST, FONT_W
 _KS = Ks(KS_ARCH_ARM64, KS_MODE_LITTLE_ENDIAN)
 
 # L1 API table offsets (same ABI as core/fbui_pro_parts/symbols.py)
+API_INFO = 0x08
 API_GD_PTR = 0x28
 API_DISP_UPD = 0x38
 API_UI_STATE = 0x98
+API_MEMALIGN = 0xC0
+API_BIO_OPEN = 0x10
+API_BIO_CLOSE = 0x20
+API_BIO_WRITE = 0x88
 
 # UI_STATE field offsets used by this module (see core/mirror_xaga.py UI_STATE)
 UI_SEL_OFF = 0x04
@@ -64,6 +69,42 @@ MENU_TABLE_STRIDE = 0x20
 MENU_TABLE_COUNT = 5
 MENU_VALID_OFF = 0x18
 MENU_LABEL_OFF = 0x08
+
+# ---- RAM fastboot boot (EVT_FASTBOOT_BOOT) -------------------------------------
+# The slot loader hands this module a 2 MiB-aligned arena: [arena, arena+0x200000)
+# is flipped to RO+X and executed, the 64 KiB right after it stays RW.  The
+# module parks its RAM-boot state there (`scratch(reg)` in _emit_fbboot),
+# addressed through the arena alignment instead of a stored pointer.
+EVT_FASTBOOT_BOOT = 5
+ARENA_RO_SIZE = 0x200000
+STAGE_SCRATCH_OFF = 0x200000
+# Breadcrumb record on the work slot: {u32 magic, u32 id, u64 value}, one per
+# staging milestone (see _emit_fbboot).  A crash later in the boot flow then
+# leaves the last reached stage on flash.
+BREADCRUMB_OFF = 0x780000
+BREADCRUMB_MAGIC = 0x31424758          # "XGB1" little-endian
+MARK_ENTER = 1
+MARK_STAGE_SIZE = 2
+MARK_ALLOC = 3
+MARK_COPIED = 4
+MARK_INSTALLED = 5
+MARK_PRELOAD = 6
+MARK_BAD_ARG = 0x11
+MARK_BAD_MAGIC = 0x12
+MARK_BAD_ALLOC = 0x13
+# boot_a / boot_b partition size on xaga (blockdev on device) -- the staged
+# buffer must cover the whole partition because libavb's load_full_partition()
+# compares out_num_bytes_preloaded against the partition size, and that is the
+# size this module reports.
+BOOT_PART_SIZE = 0x4000000
+# LK publishes max-download-size 0x8000000 (128 MiB download buffer); anything
+# larger cannot have arrived over `download:` anyway.
+FB_STAGE_MAX = 0x8000000
+# &AvbOps.get_preloaded_partition (avb_hal.c `AvbOps ops` + 0x20; stock NULL).
+AVB_OPS_VA = 0xFFFF000050FC33B0
+AVB_PRELOAD_VA = AVB_OPS_VA + 0x20
+# "ANDROID!" boot image magic, first four bytes little-endian.
+BOOT_MAGIC_WORD = 0x52444E41
 
 # Colours (XRGB8888, same encoding as the on-device pixel probe 0xFF00FF00)
 C_BG = 0xFF0A0F1C
@@ -490,6 +531,242 @@ xg_early:
 """
 
 
+def _emit_fbboot(stage_min: int, stage_max: int, work_slot: str) -> str:
+    """xg_fbboot / xg_preload / xg_mark: stage a downloaded boot image in RAM.
+
+    EVT_FASTBOOT_BOOT (x21 = &(dl_base, dl_size)) copies the freshly downloaded
+    boot image into a private heap buffer of ``max(stage_min, align(dl_size))``
+    bytes, zero-fills the tail and installs ``xg_preload`` as
+    ``AvbOps->get_preloaded_partition``.  The stock boot flow then runs
+    unchanged: libavb asks for the whole boot partition, gets our buffer
+    (``out_num_bytes`` == partition size, which is what
+    ``load_full_partition()`` insists on), and verification errors are already
+    tolerated in this device's Orange-State boot state, so a custom kernel boots
+    with zero flash writes.  Returns 1 when installed, 0 (fail-closed)
+    otherwise.
+
+    Every milestone also drops a 16 B breadcrumb at work_slot@BREADCRUMB_OFF
+    ({u32 'XGB1', u32 id, u64 value}) through the bio API: a crash inside the
+    boot flow leaves the last completed stage on flash, so the device can be
+    diagnosed from Android/fastboot without a living expdb ring.
+    """
+
+    def scratch(reg: str = "x5") -> str:
+        """reg = (adr(xg_preload) & ~0x1FFFFF) + STAGE_SCRATCH_OFF."""
+        return (
+            f"    adr  {reg}, xg_preload\n"
+            f"    lsr  {reg}, {reg}, #21\n"
+            f"    lsl  {reg}, {reg}, #21\n"
+            f"    add  {reg}, {reg}, #{STAGE_SCRATCH_OFF}\n"
+        )
+
+    def mark(mid: int, val_reg: str) -> str:
+        # value move first: val_reg may be x0, which the id load would clobber
+        return f"    mov  x1, {val_reg}\n    mov  w0, #{mid}\n    bl   xg_mark\n"
+
+    return f"""
+// ---------------------------------------------------------------------------
+// xg_fbboot: EVT_FASTBOOT_BOOT (5).  x19=api, x21=&(dl_base, dl_size).
+// ---------------------------------------------------------------------------
+xg_fbboot:
+{scratch("x5")}    str  x19, [x5, #0x18]                // api table for xg_mark/xg_preload
+                                        // (parked first: even a rejected call marks)
+    cbz  x21, xgfb_bad_arg
+    ldp  x9, x10, [x21]                  // x9 = dl_base, x10 = dl_size
+    cbz  x9, xgfb_bad_arg
+    cmp  x10, #0x1000                    // smallest plausible boot.img
+    b.lo xgfb_bad_arg
+    str  x9,  [x5, #0x20]                // dl_base
+    str  x10, [x5, #0x08]                // dl_size
+{mark(1, "x10")}{scratch("x5")}    ldr  x9,  [x5, #0x20]
+    ldr  x10, [x5, #0x08]
+    ldr  w11, [x9]
+{_mov32("w12", BOOT_MAGIC_WORD)}         // "ANDR"
+    cmp  w11, w12
+    b.ne xgfb_bad_magic
+    add  x13, x10, #0xFFF
+    and  x13, x13, #0xFFFFFFFFFFFFF000   // align_up(dl_size, 4 KiB)
+{_mov64("x14", stage_min)}
+    cmp  x13, x14
+    csel x13, x14, x13, lo               // stage_size = max(stage_min, dl_size)
+{_mov64("x15", stage_max)}
+    cmp  x13, x15
+    b.hi xgfb_bad_alloc
+    str  x13, [x5, #0x10]                // stage_size
+    ldr  x16, [x19, #{API_MEMALIGN}]
+    cbz  x16, xgfb_bad_alloc
+{mark(2, "x13")}{scratch("x5")}    ldr  x13, [x5, #0x10]
+    ldr  x16, [x19, #{API_MEMALIGN}]
+    mov  x0, #0x1000
+    mov  x1, x13
+    blr  x16
+    cbz  x0, xgfb_bad_alloc
+{scratch("x5")}    str  x0, [x5, #0x00]                 // stage_va
+{mark(3, "x0")}
+    // copy dl_base[0..dl_size) -> stage_va (16 B loop + byte tail)
+{scratch("x5")}    ldr  x15, [x5, #0x00]                // stage_va
+    ldr  x9,  [x5, #0x20]                // dl_base
+    ldr  x10, [x5, #0x08]                // dl_size
+    ldr  x13, [x5, #0x10]                // stage_size
+    mov  x11, x9
+    mov  x12, x15
+    lsr  x16, x10, #4
+    cbz  x16, xgfb_c_tail
+xgfb_c16:
+    ldp  x5, x6, [x11], #16
+    stp  x5, x6, [x12], #16
+    subs x16, x16, #1
+    b.ne xgfb_c16
+xgfb_c_tail:
+    and  x16, x10, #15
+    cbz  x16, xgfb_zero
+xgfb_cbyte:
+    ldrb w5, [x11], #1
+    strb w5, [x12], #1
+    subs x16, x16, #1
+    b.ne xgfb_cbyte
+xgfb_zero:
+    // zero [dl_size, stage_size) so AVB reads past the image see clean zeros
+    sub  x16, x13, x10
+    cbz  x16, xgfb_mark4
+xgfb_z16:
+    lsr  x5, x16, #4
+    cbz  x5, xgfb_z_tail
+xgfb_z16_lp:
+    stp  xzr, xzr, [x12], #16
+    subs x5, x5, #1
+    b.ne xgfb_z16_lp
+xgfb_z_tail:
+    and  x16, x16, #15
+    cbz  x16, xgfb_mark4
+xgfb_zbyte:
+    strb wzr, [x12], #1
+    subs x16, x16, #1
+    b.ne xgfb_zbyte
+xgfb_mark4:
+{mark(4, "x15")}    // install AvbOps->get_preloaded_partition
+{_mov64("x6", AVB_PRELOAD_VA)}\n    adr  x7, xg_preload
+    str  x7, [x6]                        // AVB asks us for the boot partition
+{mark(5, "x7")}    b    xg_ret1
+
+// decline reasons: fastboot INFO line + a breadcrumb id (0x11..0x13)
+xgfb_bad_arg:
+    mov  w0, #0x11
+    mov  x1, xzr
+    bl   xg_mark
+    adr  x0, s_fb_arg
+    b    xgfb_info
+xgfb_bad_magic:
+    mov  w0, #0x12
+    mov  x1, xzr
+    bl   xg_mark
+    adr  x0, s_fb_magic
+    b    xgfb_info
+xgfb_bad_alloc:
+    mov  w0, #0x13
+    mov  x1, xzr
+    bl   xg_mark
+    adr  x0, s_fb_alloc
+xgfb_info:
+    ldr  x9, [x19, #{API_INFO}]
+    cbz  x9, xg_ret0
+    blr  x9
+    b    xg_ret0
+
+// ---------------------------------------------------------------------------
+// xg_preload(ops, partition, num_bytes, **out_pointer, *out_num_preloaded)
+//   AvbOps->get_preloaded_partition.  Returns AVB_IO_RESULT_OK (0) with
+//   *out_pointer = NULL for every other partition (libavb falls back to
+//   read_from_partition); for boot / boot_a / boot_b it hands back the staged
+//   buffer and reports the full requested size, or AVB_IO_RESULT_ERROR_IO (2)
+//   when we cannot satisfy the request (never a silent flash fallback).
+// ---------------------------------------------------------------------------
+xg_preload:
+    stp  x29, x30, [sp, #-0x30]!
+    stp  x19, x20, [sp, #0x10]
+    stp  x21, x22, [sp, #0x20]
+    mov  x19, x3                         // &out_pointer
+    mov  x20, x4                         // &out_num_preloaded
+    mov  x21, x2                         // num_bytes
+    str  xzr, [x19]
+    str  xzr, [x20]
+    cbz  x1, xgpl_ok
+    ldr  w8, [x1]                        // "boot"
+    movz w9, #0x6F62                     // "bo"
+    movk w9, #0x746F, lsl #16            // "ot"
+    cmp  w8, w9
+    b.ne xgpl_ok
+    ldrb w8, [x1, #4]
+    cbz  w8, xgpl_match                  // "boot"
+    cmp  w8, #0x5F                       // '_' -> boot_a / boot_b
+    b.ne xgpl_ok
+    ldrb w8, [x1, #6]
+    cbnz w8, xgpl_ok
+xgpl_match:
+{scratch("x9")}    ldr  x10, [x9, #0x00]                // stage_va
+    ldr  x11, [x9, #0x10]                // stage_size
+    cbz  x10, xgpl_ok
+    cmp  x21, x11
+    b.hi xgpl_err
+    str  x10, [x19]
+    str  x21, [x20]
+{mark(6, "x21")}xgpl_ok:
+    mov  w0, #0                          // AVB_IO_RESULT_OK
+    b    xgpl_ret
+xgpl_err:
+    mov  w0, #2                          // AVB_IO_RESULT_ERROR_IO
+xgpl_ret:
+    ldp  x21, x22, [sp, #0x20]
+    ldp  x19, x20, [sp, #0x10]
+    ldp  x29, x30, [sp], #0x30
+    ret
+
+// ---------------------------------------------------------------------------
+// xg_mark(w0 = id, x1 = value): best-effort breadcrumb at work_slot+SCRATCH.
+// Preserves x19..x28 and never fails the caller.
+// ---------------------------------------------------------------------------
+xg_mark:
+    stp  x29, x30, [sp, #-0x50]!
+    stp  x19, x20, [sp, #0x10]
+    stp  x21, x22, [sp, #0x20]
+    mov  w19, w0
+    mov  x20, x1
+{scratch("x9")}    ldr  x21, [x9, #0x18]                // api table
+    cbz  x21, xm_ret
+    adr  x0, s_slot_name
+    ldr  x9, [x21, #{API_BIO_OPEN}]
+    cbz  x9, xm_ret
+    blr  x9
+    cbz  x0, xm_ret
+    mov  x22, x0                         // bdev
+{_mov32("w8", BREADCRUMB_MAGIC)}\n    str  w8, [sp, #0x30]
+    str  w19, [sp, #0x34]
+    str  x20, [sp, #0x38]
+    mov  x0, x22
+    add  x1, sp, #0x30
+{_mov64("x2", BREADCRUMB_OFF)}\n    mov  x3, #16
+    ldr  x9, [x21, #{API_BIO_WRITE}]
+    cbz  x9, xm_close
+    blr  x9
+xm_close:
+    mov  x0, x22
+    ldr  x9, [x21, #{API_BIO_CLOSE}]
+    cbz  x9, xm_ret
+    blr  x9
+xm_ret:
+    ldp  x21, x22, [sp, #0x20]
+    ldp  x19, x20, [sp, #0x10]
+    ldp  x29, x30, [sp], #0x50
+    ret
+
+    .balign 4
+s_fb_arg:   .asciz "LKF: boot arg"
+s_fb_magic: .asciz "LKF: boot magic"
+s_fb_alloc: .asciz "LKF: boot stage"
+    .balign 4
+"""
+
+
 def _emit_draw_ui(work_slot: str) -> str:
     """draw_ui(w0=sel): full graphic repaint + display update."""
     body: list[str] = [
@@ -590,16 +867,28 @@ def _emit_rodata(work_slot: str) -> str:
     parts.append(f's_brand1: .asciz "{BRAND1.decode()}"\n')
     parts.append(f's_brand2: .asciz "slot {work_slot}"\n')
     parts.append(f's_brand:  .asciz "LK-FORGE SLOT UI  slot {work_slot}"\n')
+    parts.append(f's_slot_name: .asciz "{work_slot}"\n')
     parts.append("\n    .balign 16\n")
     parts.append(_db_blob("font_tbl", FONT_8X16))
     parts.append("\n")
     return "".join(parts)
 
 
-def build_fbui_xaga_module(work_slot: str = "lk_a") -> bytes:
-    """Assemble the xaga fbui boot-menu slot module."""
+def build_fbui_xaga_module(
+    work_slot: str = "lk_a",
+    *,
+    stage_min: int = BOOT_PART_SIZE,
+    stage_max: int = FB_STAGE_MAX,
+) -> bytes:
+    """Assemble the xaga fbui boot-menu slot module.
+
+    ``stage_min`` / ``stage_max`` bound the RAM fastboot-boot staging buffer
+    (defaults: the device's boot partition size and LK's max-download-size).
+    """
     if work_slot not in ("lk_a", "lk_b"):
         raise ValueError(f"work_slot must be lk_a or lk_b, got {work_slot!r}")
+    if stage_min <= 0 or stage_max <= 0 or stage_min > stage_max:
+        raise ValueError(f"bad staging bounds {stage_min:#x}..{stage_max:#x}")
     src = "".join(
         (
             """
@@ -612,7 +901,8 @@ entry:
     stp x27, x28, [sp, #0x50]
     mov x19, x2
     mov w20, w3
-    mov w21, w4
+    mov x21, x4                         // arg: menu index/key code, or a 64-bit
+                                        // pointer for EVT_FASTBOOT_BOOT
     ldr x9, [x19, #%d]
     cbz x9, xg_ret0
     ldr x22, [x9]
@@ -635,6 +925,8 @@ entry:
     b.eq xg_logo
     cmp w20, #3
     b.eq xg_tick
+    cmp w20, #%d
+    b.eq xg_fbboot
     b xg_ret0
 
 xg_logo:
@@ -677,11 +969,13 @@ xg_epi:
                 API_GD_PTR, GD_FRAME_ADDR, GD_WIDTH, GD_HEIGHT,
                 2,  # lsl #2 == 4 bytes per pixel
                 API_UI_STATE,
+                EVT_FASTBOOT_BOOT,      # dispatch: cmp w20, #EVT_FASTBOOT_BOOT
                 UI_SEL_OFF, UI_DRAWN_OFF,
                 UI_DRAWN_OFF, UI_SEL_OFF, UI_SEL_OFF,
             ),
             _emit_helpers(),
             _emit_early_badge(),
+            _emit_fbboot(stage_min, stage_max, work_slot),
             _emit_draw_ui(work_slot),
             _emit_rodata(work_slot),
         )

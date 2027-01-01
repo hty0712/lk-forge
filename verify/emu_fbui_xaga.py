@@ -39,9 +39,18 @@ from unicorn.arm64_const import (  # noqa: E402
 )
 
 from core.fbui_xaga import (  # noqa: E402
+    API_BIO_CLOSE,
+    API_BIO_OPEN,
+    API_BIO_WRITE,
     API_DISP_UPD,
     API_GD_PTR,
+    API_MEMALIGN,
     API_UI_STATE,
+    AVB_OPS_VA,
+    AVB_PRELOAD_VA,
+    BOOT_PART_SIZE,
+    BREADCRUMB_MAGIC,
+    BREADCRUMB_OFF,
     C_ACCENT,
     C_BAND,
     C_BG,
@@ -50,22 +59,58 @@ from core.fbui_xaga import (  # noqa: E402
     C_SEL_TEXT,
     C_TEXT,
     C_TITLE,
+    EVT_FASTBOOT_BOOT,
+    FB_STAGE_MAX,
     MENU_LABEL_OFF,
     MENU_TABLE_COUNT,
     MENU_TABLE_BIN,
     MENU_TABLE_STRIDE,
     MENU_TABLE_VA,
     MENU_VALID_OFF,
+    MARK_ALLOC,
+    MARK_BAD_ALLOC,
+    MARK_BAD_ARG,
+    MARK_BAD_MAGIC,
+    MARK_COPIED,
+    MARK_ENTER,
+    MARK_INSTALLED,
+    MARK_PRELOAD,
+    MARK_STAGE_SIZE,
+    STAGE_SCRATCH_OFF,
     UI_DRAWN_OFF,
     UI_SEL_OFF,
     build_fbui_xaga_module,
 )
 import core.mirror_xaga as MX  # noqa: E402
+from core.profile_loader import load_profile  # noqa: E402
 
 # The module reads the stock item table through an absolute VA; a wrong constant
 # is an unmapped read (data abort) on device, so pin it against the mirror ALIAS.
 assert MENU_TABLE_VA == MX.ALIAS + MENU_TABLE_BIN, (
     f"MENU_TABLE_VA {MENU_TABLE_VA:#x} != ALIAS + {MENU_TABLE_BIN:#x}"
+)
+
+# RAM fastboot-boot anchors: the slot module writes AvbOps+0x20 and sizes its
+# staging buffer from the same facts the profile declares, so pin both against
+# the mirror module and profiles/devices/xiaomi/xaga/fw/fix12.toml.
+assert AVB_OPS_VA == MX.AVB_OPS_VA, f"AVB_OPS_VA {AVB_OPS_VA:#x} != mirror"
+assert AVB_PRELOAD_VA == MX.AVB_PRELOAD_VA
+assert MX.EVT_FASTBOOT_BOOT == EVT_FASTBOOT_BOOT
+_XAGA_SYMS = {
+    s["name"]: s
+    for s in load_profile(
+        ROOT / "profiles" / "devices" / "xiaomi" / "xaga" / "fw" / "fix12.toml"
+    ).get("sym", [])
+    if isinstance(s, dict) and "name" in s
+}
+assert _XAGA_SYMS["avb_ops"].get("addr") == (AVB_OPS_VA & 0xFFFFFFFF), (
+    f"profile avb_ops {_XAGA_SYMS['avb_ops'].get('addr')} != {AVB_OPS_VA:#x}"
+)
+assert _XAGA_SYMS["fb_boot_stage_min"].get("addr") == BOOT_PART_SIZE, (
+    f"profile fb_boot_stage_min != {BOOT_PART_SIZE:#x}"
+)
+assert _XAGA_SYMS["fb_boot_stage_max"].get("addr") == FB_STAGE_MAX, (
+    f"profile fb_boot_stage_max != {FB_STAGE_MAX:#x}"
 )
 
 LABELS = (
@@ -86,6 +131,25 @@ UI_STATE = API_BASE + 0x1200
 STACK = 0x40000000
 STACK_SIZE = 0x10000
 DISP_STUB = API_BASE + 0x2000        # disp_update stand-in (b .)
+MEMALIGN_STUB = API_BASE + 0x2100    # memalign(boundary, size) stand-in
+BIO_OPEN_STUB = API_BASE + 0x2200    # bio_open_by_label(name) stand-in
+BIO_WRITE_STUB = API_BASE + 0x2300   # bio_write(dev, buf, off, len) stand-in
+BIO_CLOSE_STUB = API_BASE + 0x2400   # bio_close(dev) stand-in
+STAGE_BASE = 0x50000000              # fake heap for the staged boot image
+STAGE_MAP = 0x40000
+AVB_PAGE = AVB_PRELOAD_VA & ~0xFFF   # AvbOps `.data` page
+DL_BASE = 0x60000000                 # fastboot download buffer stand-in
+DL_MAP = 0x40000
+# The slot loader passes arg (x4) as a full 64-bit pointer (a real LK stack
+# address), so keep the pair above 4 GiB: a `mov w21, w4` truncation would
+# then fault instead of passing unnoticed.
+PAIR_BASE = 0x8000000000
+SCRATCH = MODULE_BASE + STAGE_SCRATCH_OFF   # RW scratch after the RO+X arena
+
+# Small staging bounds keep Unicorn memory tiny; the shipped module defaults
+# (BOOT_PART_SIZE / FB_STAGE_MAX) are pinned against the profile above.
+EMU_STAGE_MIN = 0x4000
+EMU_STAGE_MAX = 0x10000
 
 WIDTH = 1080
 HEIGHT = 2460
@@ -93,8 +157,13 @@ HEIGHT = 2460
 
 class Emu:
     def __init__(self) -> None:
-        self.module = build_fbui_xaga_module("lk_a")
+        self.module = build_fbui_xaga_module(
+            "lk_a", stage_min=EMU_STAGE_MIN, stage_max=EMU_STAGE_MAX
+        )
         self.disp_calls = 0
+        self.memalign_calls: list[tuple[int, int]] = []
+        self.marks: list[tuple[int, int, int]] = []      # (offset, id, value)
+        self.bio_opens: list[bytes] = []
         self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         uc = self.uc
         uc.mem_map(MODULE_BASE, 0x10000)
@@ -102,6 +171,11 @@ class Emu:
         uc.mem_map(FB_BASE, (WIDTH * HEIGHT * 4 + 0xFFF) & ~0xFFF)
         uc.mem_map(API_BASE, 0x10000)
         uc.mem_map(STACK - STACK_SIZE, STACK_SIZE)
+        uc.mem_map(SCRATCH & ~0xFFF, 0x2000)      # arena RW scratch
+        uc.mem_map(AVB_PAGE, 0x1000)              # AvbOps struct page
+        uc.mem_map(STAGE_BASE, STAGE_MAP)         # memalign results land here
+        uc.mem_map(DL_BASE, DL_MAP)               # download buffer stand-in
+        uc.mem_map(PAIR_BASE, 0x1000)             # &(dl_base, dl_size), above 4 GiB
 
         # GraphicsDevice (mtk_cfb.c:84): frameAddr/memSize/format/bpp/width/height
         # +0x00 frameAddr(u64), +0x08 memSize(u32), +0x0C format, +0x10 bpp,
@@ -114,15 +188,65 @@ class Emu:
         uc.mem_write(API_BASE + API_GD_PTR, struct.pack("<Q", GD_PTR_SLOT))
         uc.mem_write(API_BASE + API_DISP_UPD, struct.pack("<Q", DISP_STUB))
         uc.mem_write(API_BASE + API_UI_STATE, struct.pack("<Q", UI_STATE))
+        uc.mem_write(API_BASE + API_MEMALIGN, struct.pack("<Q", MEMALIGN_STUB))
+        uc.mem_write(API_BASE + API_BIO_OPEN, struct.pack("<Q", BIO_OPEN_STUB))
+        uc.mem_write(API_BASE + API_BIO_WRITE, struct.pack("<Q", BIO_WRITE_STUB))
+        uc.mem_write(API_BASE + API_BIO_CLOSE, struct.pack("<Q", BIO_CLOSE_STUB))
+        # AvbOps.get_preloaded_partition starts NULL, exactly like stock
+        uc.mem_write(AVB_PRELOAD_VA, struct.pack("<Q", 0))
         # disp_update stub: infinite loop (we stop on the hook)
         uc.mem_write(DISP_STUB, struct.pack("<I", 0x14000000))
+        # memalign / bio stubs: infinite loop, served by the code hooks below
+        for stub in (MEMALIGN_STUB, BIO_OPEN_STUB, BIO_WRITE_STUB, BIO_CLOSE_STUB):
+            uc.mem_write(stub, struct.pack("<I", 0x14000000))
 
         def on_code(u, address, size, _ud):
             if address == DISP_STUB:
                 self.disp_calls += 1
                 u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
 
+        def on_memalign(u, address, size, _ud):
+            boundary = u.reg_read(UC_ARM64_REG_X0)
+            nbytes = u.reg_read(UC_ARM64_REG_X1)
+            self.memalign_calls.append((boundary, nbytes))
+            u.reg_write(UC_ARM64_REG_X0, STAGE_BASE)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
+        def on_bio_open(u, address, size, _ud):
+            name = u.reg_read(UC_ARM64_REG_X0)
+            raw = bytearray()
+            while True:
+                b = bytes(u.mem_read(name + len(raw), 1))
+                if b == b"\x00":
+                    break
+                raw += b
+            self.bio_opens.append(bytes(raw))
+            u.reg_write(UC_ARM64_REG_X0, 0x1234)     # fake bdev handle
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
+        def on_bio_write(u, address, size, _ud):
+            buf = u.reg_read(UC_ARM64_REG_X1)
+            off = u.reg_read(UC_ARM64_REG_X2)
+            nbytes = u.reg_read(UC_ARM64_REG_X3)
+            rec = bytes(u.mem_read(buf, nbytes))
+            if nbytes == 16:
+                magic, mid, val = struct.unpack("<IIQ", rec)
+                if magic == BREADCRUMB_MAGIC:
+                    self.marks.append((off, mid, val))
+            u.reg_write(UC_ARM64_REG_X0, nbytes)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
+        def on_bio_close(u, address, size, _ud):
+            u.reg_write(UC_ARM64_REG_X0, 0)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
         uc.hook_add(UC_HOOK_CODE, on_code, begin=DISP_STUB, end=DISP_STUB + 3)
+        uc.hook_add(
+            UC_HOOK_CODE, on_memalign, begin=MEMALIGN_STUB, end=MEMALIGN_STUB + 3
+        )
+        uc.hook_add(UC_HOOK_CODE, on_bio_open, begin=BIO_OPEN_STUB, end=BIO_OPEN_STUB + 3)
+        uc.hook_add(UC_HOOK_CODE, on_bio_write, begin=BIO_WRITE_STUB, end=BIO_WRITE_STUB + 3)
+        uc.hook_add(UC_HOOK_CODE, on_bio_close, begin=BIO_CLOSE_STUB, end=BIO_CLOSE_STUB + 3)
 
         # ui_state initial: stale DRAM, no sel/drawn
         self.set_ui(sel=0xA5, drawn=0xFF)
@@ -170,10 +294,48 @@ class Emu:
         uc.emu_start(MODULE_BASE, STACK - 0x1000, count=200_000_000)
         return uc.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF
 
+    # ---- RAM fastboot boot helpers -------------------------------------
+    def set_dl(self, data: bytes) -> int:
+        """Place `data` in the fake download buffer; return &(dl_base, dl_size)."""
+        self.uc.mem_write(DL_BASE, data)
+        self.uc.mem_write(PAIR_BASE, struct.pack("<QQ", DL_BASE, len(data)))
+        return PAIR_BASE
+
+    def avb_preload_field(self) -> int:
+        return struct.unpack("<Q", self.uc.mem_read(AVB_PRELOAD_VA, 8))[0]
+
+    def scratch_state(self) -> tuple[int, int, int]:
+        raw = bytes(self.uc.mem_read(SCRATCH, 0x18))
+        return struct.unpack("<QQQ", raw)
+
+    def call_preload(self, name: bytes, num_bytes: int) -> tuple[int, int, int]:
+        """Call the installed get_preloaded_partition(); (ret, out_ptr, out_num)."""
+        fn = self.avb_preload_field()
+        if not fn:
+            raise AssertionError("AvbOps.get_preloaded_partition not installed")
+        uc = self.uc
+        name_va = API_BASE + 0x3000
+        out_ptr_va = API_BASE + 0x3100
+        out_num_va = API_BASE + 0x3110
+        uc.mem_write(name_va, name + b"\x00")
+        uc.mem_write(out_ptr_va, b"\xff" * 8)
+        uc.mem_write(out_num_va, b"\xff" * 8)
+        uc.reg_write(UC_ARM64_REG_X0, 0)              # ops (unused)
+        uc.reg_write(UC_ARM64_REG_X1, name_va)
+        uc.reg_write(UC_ARM64_REG_X2, num_bytes)
+        uc.reg_write(UC_ARM64_REG_X3, out_ptr_va)
+        uc.reg_write(UC_ARM64_REG_X4, out_num_va)
+        uc.reg_write(UC_ARM64_REG_SP, STACK - 0x200)
+        uc.reg_write(UC_ARM64_REG_LR, STACK - 0x1000)
+        uc.emu_start(fn, STACK - 0x1000, count=100_000)
+        ret = uc.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF
+        out_ptr = struct.unpack("<Q", uc.mem_read(out_ptr_va, 8))[0]
+        out_num = struct.unpack("<Q", uc.mem_read(out_num_va, 8))[0]
+        return ret, out_ptr, out_num
+
     def px(self, x: int, y: int) -> int:
         off = (y * WIDTH + x) * 4
         return struct.unpack("<I", self.uc.mem_read(FB_BASE + off, 4))[0]
-
     def count(self, colour: int) -> int:
         fb = bytes(self.uc.mem_read(FB_BASE, WIDTH * HEIGHT * 4))
         word = struct.pack("<I", colour)
@@ -381,9 +543,126 @@ def main() -> int:
     if emu.px(WIDTH - 1, 2000) != far_before:
         failures.append("boot banner event must leave the rest of the screen alone")
 
-    # 12. other events decline
-    if emu.call(5, 0) != 0 or emu.call(6, 0) != 0:
+    # 12. other events decline (EVT 6/7 are unused; EVT 5 is RAM boot, below)
+    if emu.call(6, 0) != 0 or emu.call(7, 0) != 0:
         failures.append("unrelated events must decline")
+
+    # 13. EVT_FASTBOOT_BOOT (5): stage the downloaded boot image for AVB
+    # The slot loader passes arg in x4 as a full 64-bit value (a stack pointer on
+    # device). Entry used to do `mov w21, w4`, which truncated it to 32 bits and
+    # faulted on the first `ldp [x21]` -- pin the 64-bit form in the bytes.
+    head = bytes(emu.module[:0x60])
+    words = [struct.unpack_from("<I", head, i)[0] for i in range(0, len(head), 4)]
+    if 0x2A0403F5 in words:                     # mov w21, w4
+        failures.append("entry truncates arg with `mov w21, w4`")
+    if 0xAA0403F5 not in words:                 # mov x21, x4
+        failures.append("entry must save arg with `mov x21, x4`")
+    if emu.avb_preload_field() != 0:
+        failures.append("AvbOps.get_preloaded_partition must start NULL")
+    # 13a. decline paths stage nothing, allocate nothing and leave AvbOps alone
+    if emu.call(EVT_FASTBOOT_BOOT, 0) != 0:
+        failures.append("EVT5 with a NULL arg pointer must decline")
+    if emu.call(EVT_FASTBOOT_BOOT, emu.set_dl(b"x" * 0x800)) != 0:
+        failures.append("EVT5 with dl_size < 0x1000 must decline")
+    if emu.call(EVT_FASTBOOT_BOOT, emu.set_dl(b"XXXX" + b"\x00" * 0x2000)) != 0:
+        failures.append("EVT5 with a non-ANDROID! header must decline")
+    if emu.call(
+        EVT_FASTBOOT_BOOT, emu.set_dl(b"ANDR" + b"\x00" * (EMU_STAGE_MAX + 0x1000))
+    ) != 0:
+        failures.append("EVT5 above stage_max must decline")
+    if emu.memalign_calls:
+        failures.append("declined EVT5 must not call memalign")
+    if emu.avb_preload_field() != 0:
+        failures.append("declined EVT5 must leave AvbOps untouched")
+    # every decision leaves a breadcrumb on the work slot (crash forensics)
+    got_decline = [(mid, val) for _off, mid, val in emu.marks]
+    want_decline = [
+        (MARK_BAD_ARG, 0),                 # NULL arg pointer
+        (MARK_BAD_ARG, 0),                 # dl_size < 0x1000
+        (MARK_ENTER, 0x2004),              # "XXXX" + 0x2000 zeros
+        (MARK_BAD_MAGIC, 0),
+        (MARK_ENTER, 0x11004),             # "ANDR" but above stage_max
+        (MARK_BAD_ALLOC, 0),
+    ]
+    if got_decline != want_decline:
+        failures.append(f"decline breadcrumbs {got_decline} != {want_decline}")
+    if any(off != BREADCRUMB_OFF for off, _mid, _val in emu.marks):
+        failures.append("breadcrumb offset must be BREADCRUMB_OFF")
+    if emu.bio_opens != [b"lk_a"] * len(emu.marks):
+        failures.append(f"breadcrumb bio_open names -> {emu.bio_opens}")
+
+    # 13b. accept path: odd-sized image -> stage_min buffer, copy + zero tail,
+    #      state parked in the arena RW scratch, AvbOps+0x20 installed
+    payload = b"ANDR" + bytes((i * 7 + 3) & 0xFF for i in range(0x1201 - 4))
+    disp_before_boot = emu.disp_calls
+    emu.marks.clear()
+    if emu.call(EVT_FASTBOOT_BOOT, emu.set_dl(payload)) != 1:
+        failures.append("EVT5 with a valid ANDROID! image must claim (return 1)")
+    if emu.memalign_calls != [(0x1000, EMU_STAGE_MIN)]:
+        failures.append(f"memalign arguments {emu.memalign_calls} not "
+                        f"[(0x1000, {EMU_STAGE_MIN:#x})]")
+    staged = bytes(emu.uc.mem_read(STAGE_BASE, EMU_STAGE_MIN))
+    if staged[: len(payload)] != payload:
+        failures.append("staged bytes do not match the download buffer")
+    if staged[len(payload):] != b"\x00" * (EMU_STAGE_MIN - len(payload)):
+        failures.append("stage tail past dl_size must be zero-filled")
+    if emu.scratch_state() != (STAGE_BASE, len(payload), EMU_STAGE_MIN):
+        failures.append(f"scratch state {emu.scratch_state()} wrong")
+    preload_va = emu.avb_preload_field()
+    if not (MODULE_BASE <= preload_va < MODULE_BASE + n):
+        failures.append(f"AvbOps.get_preloaded_partition {preload_va:#x} not in "
+                        "the module")
+    if emu.disp_calls != disp_before_boot:
+        failures.append("EVT5 must not repaint")
+    got_marks = [(mid, val) for _off, mid, val in emu.marks]
+    want_marks = [
+        (MARK_ENTER, len(payload)),
+        (MARK_STAGE_SIZE, EMU_STAGE_MIN),
+        (MARK_ALLOC, STAGE_BASE),
+        (MARK_COPIED, STAGE_BASE),
+        (MARK_INSTALLED, preload_va),
+    ]
+    if got_marks != want_marks:
+        failures.append(f"stage breadcrumbs {got_marks} != {want_marks}")
+
+    # 13c. get_preloaded_partition(): boot/boot_a/boot_b get the staged buffer
+    #      with the full requested size; everything else falls back to flash
+    for name in (b"boot", b"boot_a", b"boot_b"):
+        emu.marks.clear()
+        ret, out_ptr, out_num = emu.call_preload(name, EMU_STAGE_MIN)
+        if (ret, out_ptr, out_num) != (0, STAGE_BASE, EMU_STAGE_MIN):
+            failures.append(
+                f"preload({name!r}) -> {(ret, out_ptr, out_num)}, expected "
+                f"(0, {STAGE_BASE:#x}, {EMU_STAGE_MIN:#x})"
+            )
+        if [(m, v) for _o, m, v in emu.marks] != [(MARK_PRELOAD, EMU_STAGE_MIN)]:
+            failures.append(f"preload({name!r}) breadcrumbs -> {emu.marks}")
+    emu.marks.clear()
+    for name in (b"vendor_boot_a", b"bootx", b"boot_ab", b"vendor", b"vbmeta"):
+        ret, out_ptr, out_num = emu.call_preload(name, EMU_STAGE_MIN)
+        if (ret, out_ptr, out_num) != (0, 0, 0):
+            failures.append(f"preload({name!r}) must decline cleanly, "
+                            f"got {(ret, out_ptr, out_num)}")
+    if emu.marks:
+        failures.append(f"non-boot preload must not mark -> {emu.marks}")
+    # a request we cannot satisfy is a hard error, never a silent flash fallback
+    ret, out_ptr, out_num = emu.call_preload(b"boot_a", EMU_STAGE_MIN + 1)
+    if (ret, out_ptr, out_num) != (2, 0, 0):
+        failures.append(f"oversized preload must return AVB_IO_RESULT_ERROR_IO, "
+                        f"got {(ret, out_ptr, out_num)}")
+
+    # 13d. an image larger than stage_min grows the buffer (aligned up to 4 KiB)
+    big = b"ANDR" + b"\x5a" * (0x5000 - 4)
+    emu.memalign_calls.clear()
+    if emu.call(EVT_FASTBOOT_BOOT, emu.set_dl(big)) != 1:
+        failures.append("EVT5 with a large image must claim")
+    if emu.memalign_calls != [(0x1000, 0x5000)]:
+        failures.append(f"large-image memalign {emu.memalign_calls} != [(0x1000, 0x5000)]")
+    if emu.scratch_state() != (STAGE_BASE, len(big), 0x5000):
+        failures.append(f"large-image scratch {emu.scratch_state()} wrong")
+    ret, out_ptr, out_num = emu.call_preload(b"boot_a", 0x5000)
+    if (ret, out_ptr, out_num) != (0, STAGE_BASE, 0x5000):
+        failures.append(f"large-image preload -> {(ret, out_ptr, out_num)}")
 
     if failures:
         for f in failures:
@@ -394,7 +673,11 @@ def main() -> int:
         f"[PASS] fbui_xaga module {n} B: logo claim -> draw, sel repaint,"
         f" 3/5-row layouts, invalid selection, poll tick, decline paths"
     )
-    print("RESULT: PASS (fbui_xaga 1 suite / 13 cases)")
+    print(
+        "[PASS] fbui_xaga RAM fastboot boot: EVT5 staging, zero-padded AVB "
+        "buffer, AvbOps->get_preloaded_partition"
+    )
+    print("RESULT: PASS (fbui_xaga 2 suites)")
     return 0
 
 

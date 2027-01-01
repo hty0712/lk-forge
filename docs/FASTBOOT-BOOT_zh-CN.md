@@ -79,6 +79,29 @@ typedef struct {
 
 ---
 
+## 2.5 机型变体：xaga（MT6895，已真机验证）
+
+小米 xaga（Redmi Note 11T Pro）的 LK2 走 `mt_boot → boot_linux_fdt` 链路，没有
+UEFI 栈，所以上面「自动合成 AVB 尾 + 重定向 `bdev->read` + `EFI1` 交棒」的整套
+绕行方案在该机型上不适用。xaga 版只做最小改造：
+
+- 镜区 `core/mirror_xaga.py` 注册 `boot` 命令转发桩（`core/fbui_xaga.py` 的槽
+  模块处理事件 5，`xaga` 槽区后端）。
+- 槽模块把下载好的镜像拷进 `memalign` 的大块暂存并**尾部补零**到整个 `boot_a`
+  分区大小（libavb `load_full_partition()` 要求的长度就是分区大小）。
+- 把定位好的回调写入 **`AvbOps->get_preloaded_partition`**（`avb_hal.c` 的静态
+  `AvbOps ops` + 0x20，原厂为 NULL），其余分区自动回落读闪存。
+- 本机一直处于 Orange-State（开放）启动态，`boot_vfy_policy()` 为 0 时
+  `avb_slot_verify` 的校验错误已被容忍，因此自定义 `boot.img` 不必合 AVB 尾。
+- `PE/COFF .efi` 分支在 xaga 上**不存在**（镜像里没有 UEFI 加载器）。
+
+阶段进度面包屑：槽模块把 `{u32 'XGB1', u32 id, u64 value}` 写到工作槽
+`@0x780000`（id 1/2/3/4/5 = 进入/算暂存大小/分配完成/拷贝补零完成/已安装，6 =
+`preload` 被调用，0x11..0x13 = 被拒原因），崩溃后可直接从 Android 或 fastboot
+读出来定位停在哪一步，不依赖停写 / 绕回的 `expdb`。
+
+---
+
 ## 3. 用法与验证
 
 ### 基本用法

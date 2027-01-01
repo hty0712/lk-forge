@@ -78,6 +78,9 @@ MENU_MAX = 0x2400 - BIN_MENU
 MENU_LOGO_OFF = 0x00             # entry offsets inside the blob (asserted below)
 MENU_TICK_OFF = 0x3C
 MENU_KEY_OFF = 0x68
+BIN_FBOOT = 0x02100              # 0x2100..0x2400: `boot` RAM fastboot-boot forwarding stub
+FBOOT_MAX = 0x2400 - BIN_FBOOT
+EVT_FASTBOOT_BOOT = 5            # slot event number for a staged RAM boot image
 
 # ---------------------------------------------------------------- hook anchors
 # (call-site bin, original target bin); every expect/write is an AArch64 `bl`.
@@ -125,6 +128,13 @@ BIN_STRNCMP = 0x6B4E0            # strncmp(a, b, n)
 BIN_FASTBOOT_REG = 0x056A0       # fastboot_register(name, fn, ...)
 BIN_FASTBOOT_PUBLISH = 0x05780   # fastboot_publish(name, value)
 BIN_RESP_SEND = 0x0A240          # fastboot response send (buf, len)
+BIN_CMD_CONTINUE = 0x072C0       # cmd_continue: fastboot_okay + fastboot_exit + notify_boot_linux
+
+# AvbOps instance owned by avb_hal.c (`AvbOps ops` in .data, VA = ALIAS + bin).
+# Field +0x20 is `get_preloaded_partition`; the stock image leaves it NULL, and
+# slot modules install their RAM-boot callback there (see core/fbui_xaga.py).
+AVB_OPS_VA = 0xFFFF000050FC33B0   # &ops   (bin 0xC33B0)
+AVB_PRELOAD_VA = AVB_OPS_VA + 0x20   # &ops.get_preloaded_partition (bin 0xC33D0)
 
 # Globals (full VA)
 VA_UI_STATE = 0xFFFF000050FD1000   # 64 B scratch inside .bss prebss padding (unreferenced page)
@@ -776,6 +786,11 @@ stg1_register:
     adr x0, s_max_fetch
     adr x1, s_max_fetch_val
     bl #{ALIAS + BIN_FASTBOOT_PUBLISH}     // publish max-fetch-size
+    {_mov64("x1", ALIAS + BIN_FBOOT)}
+    adr x0, s_boot_pfx
+    mov w2, #1
+    mov w3, #1                             // RAM boot: Orange-State (open) devices only
+    bl #{ALIAS + BIN_FASTBOOT_REG}         // register `boot` -> fbboot_entry
     ldp x29, x30, [sp], #0x10
     ret
 
@@ -921,6 +936,7 @@ stg1_ret:
 s_oem_stg1: .asciz "oem stg1"
 s_stage:    .asciz "stage:"
 s_fetch_pfx: .asciz "fetch:"
+s_boot_pfx: .asciz "boot"
 s_max_fetch: .asciz "max-fetch-size"
 s_max_fetch_val: .asciz "0xfff"
 s_ok:       .asciz "LKF: stg1 ok"
@@ -1048,6 +1064,73 @@ banner_hook:
     if enc is None:
         raise RuntimeError("failed to assemble banner_hook")
     return bytes(enc)
+
+
+def build_fbboot_hook(slot_dispatch_bin: int, hook_bin: int) -> bytes:
+    """Assemble the `boot` (RAM fastboot boot) forwarding stub at bin@BIN_FBOOT.
+
+    `fastboot boot <img>` (platform-tools) uploads the image with the normal
+    `download:` transfer and then sends a `boot...` command; LK hands every
+    command handler (x0 = arg, x1 = download_base, w2 = download_size) per
+    fastboot.c.  Zero policy lives here: the stub only
+
+      1. refuses unless the slot loader committed (UI_STATE loaded == 1 and the
+         XGSTATE1 magic is present) -- fail-closed on stale DRAM,
+      2. hands {download_base, download_size} to the resident slot module as
+         EVT_FASTBOOT_BOOT (5),
+      3. on w0 == 1 tail-calls the stock `cmd_continue` (fastboot_okay +
+         fastboot_exit + notify_boot_linux), so the ordinary boot flow runs and
+         `load_vfy_boot` finds the staged image through
+         AvbOps->get_preloaded_partition that the slot installed,
+      4. on w0 == 0 answers fastboot_fail("LKF: boot bad image") -- nothing is
+         written to flash on either path.
+    """
+    src = f"""
+fbboot_entry:                          // x0 = arg, x1 = dl_base, w2 = dl_size
+    stp x29, x30, [sp, #-0x30]!
+    stp x19, x20, [sp, #0x10]
+    uxtw x2, w2                        // dl_size is a C `unsigned int`: clear the
+                                       // undefined upper half before pairing it
+    stp x1, x2, [sp, #0x20]            // hand the pair to the slot on our own stack
+    adrp x19, #{VA_UI_STATE & ~0xFFF}
+    add  x19, x19, #{VA_UI_STATE & 0xFFF}
+    ldr  w8, [x19, #0x00]              // loaded must be 1 (slot ready)
+    cmp  w8, #1
+    b.ne fbb_fail
+    {_mov64("x9", UI_STATE_MAGIC)}
+    ldr  x10, [x19, #{UI_MAGIC_OFF}]
+    cmp  x10, x9
+    b.ne fbb_fail
+    ldr  x0, [x19, #0x20]              // slot_base
+    ldr  w1, [x19, #0x30]              // slot_len
+    ldr  x9, [x19, #0x28]              // slot_entry
+    adrp x2, #{ALIAS}
+    add  x2, x2, #{BIN_API_TBL}
+    mov  w3, #{EVT_FASTBOOT_BOOT}
+    add  x4, sp, #0x20                 // x4 = &(dl_base, dl_size)
+    blr  x9
+    cbz  w0, fbb_fail
+    ldp x19, x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x30
+    b    #{ALIAS + BIN_CMD_CONTINUE}   // honest stock boot flow, zero flash writes
+fbb_fail:
+    adr x0, s_fbb_bad
+    bl  #{ALIAS + BIN_FASTBOOT_FAIL}
+    ldp x19, x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x30
+    ret
+
+    .balign 4
+s_fbb_bad: .asciz "LKF: boot bad image"
+    .balign 4
+"""
+    enc, _ = _KS.asm(src, addr=ALIAS + hook_bin)
+    if enc is None:
+        raise RuntimeError("failed to assemble fbboot_entry")
+    blob = bytes(enc)
+    if len(blob) > FBOOT_MAX:
+        raise ValueError(f"fbboot stub {len(blob)} B > {FBOOT_MAX} B")
+    return blob
 
 
 def build_fetch() -> bytes:
@@ -1389,6 +1472,12 @@ def emit_all_xaga_patches(
         "body_off": BIN_MENU,
         "expect": bytes(len(menu_blob)).hex(),
         "write": menu_blob.hex(),
+    }
+    fbboot_blob = build_fbboot_hook(slot_dispatch_bin, BIN_FBOOT)
+    out["fbboot_hook_0x2100"] = {
+        "body_off": BIN_FBOOT,
+        "expect": bytes(len(fbboot_blob)).hex(),
+        "write": fbboot_blob.hex(),
     }
     out["menu_logo_hook"] = {
         "body_off": BIN_MENU_LOGO_CALL,
