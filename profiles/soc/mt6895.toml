@@ -1,0 +1,98 @@
+# profiles/soc/mt6895.toml -- MediaTek MT6895 (Dimensity 8100) SoC-level shared constants.
+#
+# Inherited by device profiles via `extends = "../../../soc/mt6895.toml"`.
+# Contains architecture, MMU page attributes, TOPRGU watchdog MMIO VA,
+# ATF SiP boot jump FID, and standard ARM64 kernel/DTB memory map constants.
+#
+# Provenance: every value below is derived from the MT6895 LK source tree
+# (platform/mediatek/mt6895, platform/mediatek/common, arch/arm64), NOT copied
+# from another device profile.
+
+schema_version = 2
+
+[soc]
+name       = "MT6895"
+family     = "MediaTek Dimensity"
+arch       = "arm64"
+page_size  = 0x1000
+block_size = 0x200000
+
+[module]
+magic = "STG1RUN"
+fixed = true
+
+# ---- SoC-level shared platform immediates (inherited by all MT6895 devices) ----
+[[sym]]
+name = "pg_attr_nc"
+addr = 0x709
+kind = "imm"
+sig  = "manual: LK PTE attr AF(0x400)|SH_INNER_SHAREABLE(0x300)|NORMAL_MEMORY(0x8)|valid(0x1) from arch/arm64/include/arch/arm64/mmu.h"
+auto = false
+
+[[sym]]
+name = "pg_attr_ro_x"
+addr = 0x789
+kind = "imm"
+sig  = "manual: pg_attr_nc | AP_P_RO_U_NA(0x80) = 0x789 (RO+X page attr, same mmu.h bitfields)"
+auto = false
+
+[[sym]]
+name = "wdt_base"
+addr = 0xFFFF00001C007000
+kind = "imm"
+sig  = "manual: RGU_BASE = KERNEL_ASPACE_BASE(0xFFFF000000000000) + IO(0x10000000) + 0x0C007000 (platform/mediatek/mt6895/include/platform/addressmap.h:156)"
+auto = false
+
+[[sym]]
+name = "smc_boot_fid"
+addr = 0xC2000115
+kind = "imm"
+sig  = "manual: MTK_SIP_KERNEL_BOOT (platform/mediatek/common/include/smc_id_table.h, 64-bit variant)"
+auto = false
+
+[[sym]]
+name = "uefi_kernel_pa"
+addr = 0x40000000
+kind = "imm"
+sig  = "manual: DRAM region base (addressmap.h REGION(DRAM, 0x40000000, 0x40000000))"
+auto = false
+
+[[sym]]
+name = "uefi_kernel_va"
+addr = 0xFFFF000040000000
+kind = "imm"
+sig  = "manual: uefi_kernel_pa + KERNEL_ASPACE_BASE (1:1 LK DRAM window)"
+auto = false
+
+# ---- Stage B (L2 RAM fastboot boot / UEFI handoff) immediates: intentionally UNKNOWN ----
+# These are per-device memory-map decisions that must be re-derived from the target
+# device (partition sizes / free DRAM window), never copied from another model.
+[[sym]]
+name = "efi_mailbox_va"
+kind = "imm"
+sig  = "manual (Stage B): 64-byte EFI handoff mailbox VA inside free DRAM"
+auto = false
+
+[[sym]]
+name = "uefi_dtb_pa"
+kind = "imm"
+sig  = "manual (Stage B): UEFI DTB load PA inside free DRAM"
+auto = false
+
+[[sym]]
+name = "uefi_dtb_va"
+kind = "imm"
+sig  = "manual (Stage B): UEFI DTB load VA"
+auto = false
+
+[[sym]]
+name = "fb_boot_stage_min"
+kind = "imm"
+sig  = "manual (Stage B): RAM fastboot-boot minimum staging window (boot partition size)"
+auto = false
+
+[[sym]]
+name = "fb_boot_stage_max"
+kind = "imm"
+sig  = "manual (Stage B): RAM fastboot-boot maximum staging window (max-download-size)"
+auto = false

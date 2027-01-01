@@ -379,15 +379,28 @@ def assemble(src_text: str, base_va: int, syms: dict, asm_size: int | None) -> b
 
 def symbol_map(prof: dict) -> dict:
     """profile 的 [[sym]] → {NAME: value}，同时给每个符号提供 _LO/_HI 两个 16 位半。"""
-    # profile 记法：**函数写 bin、全局写 VA 低 32 位**（见 tools/lkprofile.py 头注释）。
-    # 两者拼 VA 的方式不同：func → alias + bin；global → alias | low32。
+    # profile 记法：**函数写 bin、全局写 VA 低 32 位、立即数写完整 64 位值**
+    # （见 tools/lkprofile.py 头注释），与 core/m3_payloads.py::load_syms_from_profile
+    # 以及 core/fbui_pro_parts/symbols.py::FbuiProSymbols.from_profile 同口径：
+    #   func   → alias_base + bin
+    #   global → 0xFFFF000000000000 | low32（64 位 VA 原样）
+    #   imm/其它 → 原样（64 位立即数本身就是完整值）
+    # 注意：旧写法 `alias | low32` 只在 alias 低 32 位恰为 0x80000000 时与
+    # `0xFFFF000000000000 | low32` 等价；alias_base=0xFFFF000050F00000 的机型
+    # 会算成 0xFFFF000051F203F8（错位），故统一为高位掩码拼法。
     alias = int(prof["image"]["alias_base"])
     out = {}
     for s in prof.get("sym", []):
         if "addr" not in s:
             continue
         v = int(s["addr"])
-        va = (alias + v) if s.get("kind") == "func" else (alias | (v & 0xFFFFFFFF))
+        kind = s.get("kind")
+        if kind == "func":
+            va = alias + v
+        elif kind == "global":
+            va = (0xFFFF000000000000 | (v & 0xFFFFFFFF)) if v < 0x100000000 else v
+        else:
+            va = v
         low = va & 0xFFFFFFFF
         out[s["name"].upper()] = va
         out[s["name"].upper() + "_LO"] = low & 0xFFFF

@@ -1,0 +1,54 @@
+{
+  "schema": 2,
+  "device": "xiaomi/xaga",
+  "firmware": "fix12",
+  "arch": "arm64",
+  "coordinate": "bin = file - 0x1642C0 ; VA = bin + image.alias_base (0xFFFF000050F00000 for this firmware)",
+  "image_sha256": "b1521db781a92814aeeeac63d74fd34e5339182a81e7874c3f152b6f74db3c85",
+  "allow_bin": [
+    512,
+    800832
+  ],
+  "note": "Per-firmware claims for xiaomi/xaga/fix12. Caves were verified in-tree against the payload's own page-table setup (mmu_initial_mappings[0] = MEMBASE->KERNEL_BASE, MEMSIZE, flags=0 -> normal cached RWX; LK never calls arch_mmu_protect) and are now claimed by core/mirror_xaga.py. Runtime execution is proven per-stage on hardware (Stage B1 hooks + guard log observed in expdb).",
+  "regions": [
+    {
+      "name": "mirror_cave_a_0x338",
+      "bin_start": 824,
+      "bin_end": 4096,
+      "bin_hex": "0x338..0x1000",
+      "length": 3272,
+      "kind": "free",
+      "exec_role": "spare",
+      "exec_verified": true,
+      "status": "FREE",
+      "owner": "core/mirror_xaga.py",
+      "source": "inside .text (0x0..0x8691C); mmu_initial_mappings[0] maps MEMBASE->KERNEL_BASE size=MEMSIZE flags=0 (normal cached RWX, no UXN/PXN) and LK never calls arch_mmu_protect/vmm_protect_region; branch targets stay reachable (bl range +/-128 MiB); hosts guard_policy_read/guard_body/l1_api_table/boot_slot_loader/guard_puts"
+    },
+    {
+      "name": "mirror_cave_b_0x187C",
+      "bin_start": 6268,
+      "bin_end": 9216,
+      "bin_hex": "0x187C..0x2400",
+      "length": 2948,
+      "kind": "free",
+      "exec_role": "spare",
+      "exec_verified": true,
+      "status": "FREE",
+      "owner": "core/mirror_xaga.py",
+      "source": "inside .text (same mmu_initial_mappings[0] flags=0 RWX mapping, no later protect); reserved for Stage B2 (stg1/fetch)"
+    },
+    {
+      "name": "mirror_cave_c_0x8691C",
+      "bin_start": 551196,
+      "bin_end": 552960,
+      "bin_hex": "0x8691C..0x87000",
+      "length": 1764,
+      "kind": "free",
+      "exec_role": "spare",
+      "exec_verified": true,
+      "status": "FREE",
+      "owner": "core/mirror_xaga.py",
+      "source": "tail of .text (.text ends at 0x8691C, .rodata starts 0x87000 -> 1764 B tail padding); same RWX mapping as cave A; hosts dputc_dispatch + reboot_ticket_dispatch"
+    }
+  ]
+}

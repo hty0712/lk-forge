@@ -1,0 +1,29 @@
+# profiles/devices/xiaomi/xaga/device.toml -- Redmi Note 11T Pro (xiaomi / MT6895) shared device profile.
+#
+# Inherited by firmware-specific profiles under fw/*.toml via `extends = "../device.toml"`.
+
+extends = "../../../soc/mt6895.toml"
+schema_version = 2
+
+[slot_policy]
+# Default recommendation: keep lk_b untouched as fallback, iterate on lk_a.
+work     = "lk_a"
+fallback = "lk_b"
+
+[features]
+# Public Block 3A POLICY-aware write guard (sets runtime CAP_WRITE_GUARD in L1ApiTable).
+write_guard = true
+
+[device]
+vendor = "xiaomi"
+device = "xaga"
+model  = "Redmi Note 11T Pro"
+soc    = "MT6895"
+arch   = "arm64"
+
+[screen]
+# 1080x2460 panel (l16-42-02-0a DSC VDO) per the xaga LK project board config.
+width       = 1080
+height      = 2460
+bpp         = 32
+orientation = "portrait"
