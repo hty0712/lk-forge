@@ -1,0 +1,695 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""core/fbui_xaga.py -- xaga boot-menu fbui slot module (ARM64 PIC, L1 API only).
+
+Renders a graphic boot menu into the xaga framebuffer while the *stock*
+``boot_menu_select`` (bin@0xB300) keeps owning the state machine:
+
+  EVT_FASTBOOT_LOGO (2, arg 0)      draw the whole menu, return 1 -> the stock
+                                    text menu (``update_menu``) is skipped.
+  EVT_FASTBOOT_TICK (3, arg 0..4)   stock selection index changed (every
+                                    ``update_menu(sel)`` call site is re-pointed
+                                    at the slot, including the wrap-around one)
+                                    -> repaint, return 1.
+  EVT_FASTBOOT_TICK (3, arg>=0x100) key poll tick (arg & 0xFF = key index, emitted
+                                    by the ``detect_key`` call-site hook, which
+                                    always replays the stock key read itself) ->
+                                    return 1 so the screen stays claimed.
+  EVT_EARLY_INIT (1) / anything else: return 0 (stock logo / no opinion).
+
+The module never drives boot itself: the stock loop still advances the selection
+on the select key and boots the chosen entry on the OK key, so this renderer is
+purely presentational and cannot change which mode boots.
+
+Row list, labels and the highlighted index are read at runtime from the stock
+``boot_menu_select`` item table in the lk payload (``MENU_TABLE_VA``; 5 entries of
+32 B: +0x00 mode id, +0x08 label cstr, +0x10 callback, +0x18 valid byte).  xaga
+enables the two extra ``Normal Boot +ftrace/+initcall`` rows at runtime, so a
+hard-coded 3-row list would desync from the mode the OK key boots.
+
+Requires the xaga mirror hooks (core/mirror_xaga.py ``build_menu_hooks``), which
+pass arg = 0x100 | key-index from the poll site and arg = menu index from the
+``update_menu`` sites.
+"""
+from __future__ import annotations
+
+from keystone import KS_ARCH_ARM64, KS_MODE_LITTLE_ENDIAN, Ks
+
+from core.font8x16 import FONT_8X16, FONT_FIRST, FONT_H, FONT_LAST, FONT_W
+
+_KS = Ks(KS_ARCH_ARM64, KS_MODE_LITTLE_ENDIAN)
+
+# L1 API table offsets (same ABI as core/fbui_pro_parts/symbols.py)
+API_GD_PTR = 0x28
+API_DISP_UPD = 0x38
+API_UI_STATE = 0x98
+
+# UI_STATE field offsets used by this module (see core/mirror_xaga.py UI_STATE)
+UI_SEL_OFF = 0x04
+UI_DRAWN_OFF = 0x1C
+
+# GraphicsDevice layout (mtk_cfb.c:84)
+GD_FRAME_ADDR = 0x00
+GD_WIDTH = 0x14
+GD_HEIGHT = 0x18
+BPP_BYTES = 4
+
+# Stock boot_menu_select item table: bin@0xB79F8 -> VA = ALIAS + 0xB79F8.
+# 5 entries x 32 B: +0x00 mode id, +0x08 label, +0x10 callback, +0x18 valid byte.
+# (ALIAS = 0xFFFF000050F00000; verify/emu_fbui_xaga.py re-derives this from
+# core.mirror_xaga.ALIAS so a typo here cannot silently ship into a module.)
+MENU_TABLE_BIN = 0x0B79F8
+MENU_TABLE_VA = 0xFFFF000050F00000 + MENU_TABLE_BIN
+MENU_TABLE_STRIDE = 0x20
+MENU_TABLE_COUNT = 5
+MENU_VALID_OFF = 0x18
+MENU_LABEL_OFF = 0x08
+
+# Colours (XRGB8888, same encoding as the on-device pixel probe 0xFF00FF00)
+C_BG = 0xFF0A0F1C
+C_BAND = 0xFF10203A
+C_ACCENT = 0xFF2F81F7
+C_TITLE = 0xFFF0F6FC
+C_SEL_BOX = 0xFF1F6FEB
+C_SEL_TEXT = 0xFFFFFFFF
+C_BOX = 0xFF121C2E
+C_TEXT = 0xFF8BA3C7
+C_FOOT = 0xFF6E7F99
+C_BRAND = 0xFF44536B
+
+TITLE = b"LK-FORGE  XAGA"
+BRAND1 = b"LK-FORGE"
+FOOTER = b"VOL-UP: SELECT   VOL-DN: OK"
+
+# EVT_EARLY_INIT badge geometry (fixed pixel size; anchored to the margin)
+BADGE_W = 168
+BADGE_H = 64
+
+ITEM_SCALE = 4
+TITLE_SCALE = 3
+FOOTER_SCALE = 2
+BRAND_SCALE = 2
+
+
+def _mov32(reg: str, value: int) -> str:
+    """Emit a movz/movk pair sequence materialising a 32-bit constant."""
+    v = value & 0xFFFFFFFF
+    out = [f"    movz {reg}, #{v & 0xFFFF}"]
+    hi = (v >> 16) & 0xFFFF
+    if hi:
+        out.append(f"    movk {reg}, #{hi}, lsl #16")
+    return "\n".join(out)
+
+
+def _mov64(reg: str, value: int) -> str:
+    """Emit a movz/movk sequence materialising a 64-bit constant."""
+    v = value & 0xFFFFFFFFFFFFFFFF
+    out = [f"    movz {reg}, #{v & 0xFFFF}"]
+    for shift in (16, 32, 48):
+        part = (v >> shift) & 0xFFFF
+        if part:
+            out.append(f"    movk {reg}, #{part}, lsl #{shift}")
+    return "\n".join(out)
+
+
+def _entry_addr(reg: str, index_reg: str) -> str:
+    """Emit: reg = MENU_TABLE_VA + index_reg * MENU_TABLE_STRIDE."""
+    shift = {0x20: 5, 0x10: 4, 0x40: 6}[MENU_TABLE_STRIDE]
+    return (
+        _mov64(reg, MENU_TABLE_VA)
+        + f"\n    lsl w13, {index_reg}, #{shift}\n"
+        + f"    add {reg}, {reg}, w13, uxtw\n"
+    )
+
+
+def _text_px(text: bytes, scale: int) -> int:
+    return len(text) * FONT_W * scale
+
+
+def _db_blob(label: str, raw: bytes) -> str:
+    lines = [f"{label}:"]
+    for i in range(0, len(raw), 16):
+        chunk = raw[i:i + 16]
+        lines.append("    .byte " + ", ".join(f"0x{b:02X}" for b in chunk))
+    return "\n".join(lines)
+
+
+def _emit_helpers() -> str:
+    """fill_rect / draw_text primitives (x19..x28 preserved, x0..x17 scratch)."""
+    return """
+// ---------------------------------------------------------------------------
+// fill_rect(w0=x, w1=y, w2=w, w3=h, w4=colour)
+//   clobbers x0..x11.  x23=fb, w24=width, w25=height, w26=stride preserved.
+// ---------------------------------------------------------------------------
+fill_rect:
+    cmp w2, #0
+    b.le fr_ret
+    cmp w3, #0
+    b.le fr_ret
+    cmp w0, #0
+    b.lt fr_ret
+    cmp w1, #0
+    b.lt fr_ret
+    add w6, w0, w2
+    cmp w6, w24
+    b.ls fr_xok
+    mov w6, w24
+    cmp w6, w0
+    b.le fr_ret
+fr_xok:
+    add w8, w1, w3
+    cmp w8, w25
+    b.ls fr_yok
+    mov w8, w25
+    cmp w8, w1
+    b.le fr_ret
+fr_yok:
+    mul w7, w1, w26
+    add x9, x23, w7, uxtw
+fr_row:
+    add x10, x9, w0, uxtw #2
+    mov w11, w0
+fr_col:
+    cmp w11, w6
+    b.hs fr_row_end
+    str w4, [x10], #4
+    add w11, w11, #1
+    b fr_col
+fr_row_end:
+    add w1, w1, #1
+    cmp w1, w8
+    b.hs fr_ret
+    add x9, x9, w26, uxtw
+    b fr_row
+fr_ret:
+    ret
+
+// ---------------------------------------------------------------------------
+// text_px(x0=cstr, w1=scale) -> w0 = pixel width (bounded 64 chars)
+//   clobbers x0,x8,x9,x10.
+// ---------------------------------------------------------------------------
+text_px:
+    mov x8, x0
+    mov w9, #0
+tp_loop:
+    cmp w9, #64
+    b.hs tp_done
+    ldrb w10, [x8, w9, uxtw]
+    cbz w10, tp_done
+    add w9, w9, #1
+    b tp_loop
+tp_done:
+    lsl w10, w1, #3
+    mul w0, w9, w10
+    ret
+
+// ---------------------------------------------------------------------------
+// draw_text(w0=x, w1=y, x2=cstr, w3=scale(1..4), w4=colour) -> w0 = end x
+//   clobbers x0..x17.
+// ---------------------------------------------------------------------------
+draw_text:
+    mov x8, x2
+    mov w9, w0
+    mov w10, w1
+dt_char:
+    ldrb w11, [x8], #1
+    cbz w11, dt_done
+    sub w13, w11, #{FONT_FIRST}
+    cmp w13, #{FONT_SPAN}
+    b.hs dt_adv
+    lsl w13, w13, #4
+    adr x12, font_tbl
+    add x12, x12, w13, uxtw
+    mov w15, #0
+dt_row:
+    ldrb w16, [x12], #1
+    mov w17, #0
+dt_col:
+    tst w16, #0x80
+    b.eq dt_col_next
+    mul w5, w15, w3
+    add w5, w5, w10
+    cmp w5, w25
+    b.hs dt_col_next
+    mul w6, w17, w3
+    add w6, w6, w9
+    cmp w6, w24
+    b.hs dt_col_next
+    mov w7, #0
+dt_brow:
+    cmp w7, w3
+    b.hs dt_col_next
+    add w0, w5, w7
+    cmp w0, w25
+    b.hs dt_col_next
+    mul w1, w0, w26
+    add x1, x23, w1, uxtw
+    add x1, x1, w6, uxtw #2
+    mov w2, #0
+dt_bcol:
+    cmp w2, w3
+    b.hs dt_brow_next
+    add w13, w6, w2
+    cmp w13, w24
+    b.hs dt_brow_next
+    str w4, [x1], #4
+    add w2, w2, #1
+    b dt_bcol
+dt_brow_next:
+    add w7, w7, #1
+    b dt_brow
+dt_col_next:
+    lsl w16, w16, #1
+    add w17, w17, #1
+    cmp w17, #{FONT_W}
+    b.lo dt_col
+    add w15, w15, #1
+    cmp w15, #{FONT_H}
+    b.lo dt_row
+dt_adv:
+    mov w0, w3
+    lsl w0, w0, #3
+    add w9, w9, w0
+    b dt_char
+dt_done:
+    mov w0, w9
+    ret
+""".replace("{FONT_FIRST}", str(FONT_FIRST)) \
+   .replace("{FONT_SPAN}", str(FONT_LAST - FONT_FIRST + 1)) \
+   .replace("{FONT_W}", str(FONT_W)) \
+   .replace("{FONT_H}", str(FONT_H)) + _emit_row_helpers()
+
+
+def _emit_row_helpers() -> str:
+    """layout / draw_row / repaint_sel (row-granular repaint, no full wipe)."""
+    return f"""
+// ---------------------------------------------------------------------------
+// layout() -> w10 = y0 of the first valid row, w13 = row step (h/8),
+//             w14 = box height (h/16).  Valid rows are centred vertically.
+//   clobbers x0,x12,w10..w17.
+// ---------------------------------------------------------------------------
+layout:
+    mov w10, #0
+    mov w11, #0
+ly_cnt:
+    cmp w11, #{MENU_TABLE_COUNT}
+    b.hs ly_done
+{_entry_addr("x12", "w11")}
+    ldrb w13, [x12, #{MENU_VALID_OFF}]
+    cbz w13, ly_next
+    add w10, w10, #1
+ly_next:
+    add w11, w11, #1
+    b ly_cnt
+ly_done:
+    lsr w13, w25, #3                    // row step = h/8
+    lsr w14, w25, #4                    // box height = h/16
+    lsr w0, w25, #1
+    cbz w10, ly_zero
+    sub w15, w10, #1
+    mul w15, w15, w13
+    add w15, w15, w14                   // block height
+    lsr w15, w15, #1
+    sub w10, w0, w15                    // y0 = h/2 - block/2
+    ret
+ly_zero:
+    mov w10, #0
+    ret
+
+// ---------------------------------------------------------------------------
+// draw_row(w0 = stock item index, w1 = highlight 0/1)
+//   repaints ONE row (box + label); invalid entries are skipped.
+//   clobbers x0..x17.
+// ---------------------------------------------------------------------------
+draw_row:
+    stp x29, x30, [sp, #-0x40]!
+    str x19, [sp, #0x10]
+    str x20, [sp, #0x18]
+    str x21, [sp, #0x20]
+    str x22, [sp, #0x28]
+    str x23, [sp, #0x30]
+    mov w20, w0                         // stock index
+    mov w21, w1                         // highlight
+{_entry_addr("x12", "w20")}
+    ldrb w0, [x12, #{MENU_VALID_OFF}]
+    cbz w0, dr_ret
+    // row ordinal = number of valid entries below this index
+    mov w22, #0
+    mov w1, #0
+dr_ord:
+    cmp w1, w20
+    b.hs dr_ord_done
+{_entry_addr("x12", "w1")}
+    ldrb w13, [x12, #{MENU_VALID_OFF}]
+    cbz w13, dr_ord_next
+    add w22, w22, #1
+dr_ord_next:
+    add w1, w1, #1
+    b dr_ord
+dr_ord_done:
+    bl layout                           // w10=y0 w13=step w14=box_h
+    mul w0, w22, w13
+    add w0, w10, w0                     // row y
+    str w0, [sp, #0x38]
+    // ---- box ----
+    lsr w0, w24, #4                     // x = margin
+    ldr w1, [sp, #0x38]                 // y
+    lsr w2, w24, #4
+    sub w2, w24, w2, lsl #1             // box width
+    mov w3, w14                         // box height
+    cbz w21, dr_bg_off
+{_mov32("w4", C_SEL_BOX)}
+    b dr_bg_go
+dr_bg_off:
+{_mov32("w4", C_BOX)}
+dr_bg_go:
+    bl fill_rect
+    // ---- label ----
+{_entry_addr("x12", "w20")}
+    ldr x0, [x12, #{MENU_LABEL_OFF}]
+    cbz x0, dr_ret
+    mov w1, #{ITEM_SCALE}
+    bl text_px
+    lsr w1, w24, #4                     // margin
+    sub w2, w24, w1, lsl #1             // box width
+    sub w0, w2, w0
+    lsr w0, w0, #1
+    add w0, w0, w1                      // x = margin + (box - tw)/2
+    ldr w1, [sp, #0x38]
+    lsr w13, w25, #5
+    sub w13, w13, #{_HALF()}
+    add w1, w1, w13                     // y = row_y + h/32 - glyph/2
+{_entry_addr("x12", "w20")}
+    ldr x2, [x12, #{MENU_LABEL_OFF}]
+    mov w3, #{ITEM_SCALE}
+    cbz w21, dr_tx_off
+{_mov32("w4", C_SEL_TEXT)}
+    b dr_tx_go
+dr_tx_off:
+{_mov32("w4", C_TEXT)}
+dr_tx_go:
+    bl draw_text
+dr_ret:
+    ldr x23, [sp, #0x30]
+    ldr x22, [sp, #0x28]
+    ldr x21, [sp, #0x20]
+    ldr x20, [sp, #0x18]
+    ldr x19, [sp, #0x10]
+    ldp x29, x30, [sp], #0x40
+    ret
+
+// ---------------------------------------------------------------------------
+// repaint_sel(w0 = old index, w1 = new index)
+//   repaints ONLY the two affected rows and refreshes the display, so a
+//   selection change never wipes/repaints the whole frame (no screen flash).
+//   clobbers x0..x17.
+// ---------------------------------------------------------------------------
+repaint_sel:
+    stp x29, x30, [sp, #-0x30]!
+    str x20, [sp, #0x10]
+    str x21, [sp, #0x18]
+    mov w20, w0
+    mov w21, w1
+    mov w0, w21
+    mov w1, #1
+    bl draw_row
+    mov w0, w20
+    mov w1, #0
+    bl draw_row
+    mov w0, #0
+    mov w1, #0
+    mov w2, w24
+    mov w3, w25
+    ldr x9, [x19, #{API_DISP_UPD}]
+    cbz x9, rs_ret
+    blr x9
+rs_ret:
+    ldr x21, [sp, #0x18]
+    ldr x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x30
+    ret
+"""
+
+
+def _HALF() -> int:
+    """Half a label glyph height at the item scale."""
+    return FONT_H * ITEM_SCALE // 2
+
+
+def _emit_early_badge() -> str:
+    """xg_early: EVT_EARLY_INIT brand badge (bottom-left overlay, never clears)."""
+    return f"""
+// ---------------------------------------------------------------------------
+// xg_early: EVT_EARLY_INIT brand badge.
+//   Draws a small LK-FORGE chip in the bottom-left corner ON TOP of whatever
+//   the stock code already painted -- it never clears the screen, so the stock
+//   splash survives and only the badge is added.  Returns 0.
+//   w20 / w21 are free here (event / arg already consumed by the entry).
+// ---------------------------------------------------------------------------
+xg_early:
+    lsr w20, w24, #4                    // x0 = w/16 margin
+    lsr w21, w25, #3
+    sub w21, w25, w21                   // y0 = h - h/8
+    // ---- chip body ----
+    mov w0, w20
+    mov w1, w21
+    mov w2, #{BADGE_W}
+    mov w3, #{BADGE_H}
+{_mov32("w4", C_BAND)}
+    bl fill_rect
+    // ---- top accent bar ----
+    mov w0, w20
+    mov w1, w21
+    mov w2, #{BADGE_W}
+    mov w3, #4
+{_mov32("w4", C_ACCENT)}
+    bl fill_rect
+    // ---- brand text ----
+    add w0, w20, #16
+    add w1, w21, #8
+    adr x2, s_brand1
+    mov w3, #2
+{_mov32("w4", C_TITLE)}
+    bl draw_text
+    // ---- slot line ----
+    add w0, w20, #16
+    add w1, w21, #42
+    adr x2, s_brand2
+    mov w3, #1
+{_mov32("w4", C_FOOT)}
+    bl draw_text
+    // ---- display refresh ----
+    mov w0, #0
+    mov w1, #0
+    mov w2, w24
+    mov w3, w25
+    ldr x9, [x19, #{API_DISP_UPD}]
+    cbz x9, xg_ret0
+    blr x9
+    b xg_ret0
+"""
+
+
+def _emit_draw_ui(work_slot: str) -> str:
+    """draw_ui(w0=sel): full graphic repaint + display update."""
+    body: list[str] = [
+        """
+// ---------------------------------------------------------------------------
+// draw_ui(w0=sel).  x19=api, x23=fb, w24=width, w25=height, w26=stride.
+// Uses w20=margin, w21=box_w, w22=sel, w27=table index, x28=y cursor
+// (all caller-restored).
+// ---------------------------------------------------------------------------
+draw_ui:
+    stp x29, x30, [sp, #-0x50]!
+    str x19, [sp, #0x10]
+    str x20, [sp, #0x18]
+    str x21, [sp, #0x20]
+    str x22, [sp, #0x28]
+    str x27, [sp, #0x30]
+    str x28, [sp, #0x38]
+    mov w22, w0
+    lsr w20, w24, #4
+    sub w21, w24, w20, lsl #1
+""",
+        # background
+        "    mov w0, #0\n    mov w1, #0\n    mov w2, w24\n    mov w3, w25\n",
+        _mov32("w4", C_BG), "\n    bl fill_rect\n",
+        # header band h/8
+        "    mov w0, #0\n    mov w1, #0\n    mov w2, w24\n    lsr w3, w25, #3\n",
+        _mov32("w4", C_BAND), "\n    bl fill_rect\n",
+        # accent line
+        "    mov w0, #0\n    lsr w1, w25, #3\n    mov w2, w24\n    mov w3, #6\n",
+        _mov32("w4", C_ACCENT), "\n    bl fill_rect\n",
+        # title (centred in the header band, scale 3)
+        f"    sub w0, w24, #{_text_px(TITLE, TITLE_SCALE)}\n",
+        "    lsr w0, w0, #1\n"
+        f"    lsr w1, w25, #4\n    sub w1, w1, #{FONT_H * TITLE_SCALE // 2}\n",
+        "    adr x2, s_title\n    mov w3, #%d\n" % TITLE_SCALE,
+        _mov32("w4", C_TITLE), "\n    bl draw_text\n",
+    ]
+
+    # ---- rows: one draw_row() per stock entry (skips invalid entries) ------
+    body.append(f"""
+    mov w27, #0
+du_row:
+    cmp w27, #{MENU_TABLE_COUNT}
+    b.hs du_update
+    mov w0, w27
+    cmp w22, w27
+    cset w1, eq
+    bl draw_row
+    add w27, w27, #1
+    b du_row
+du_update:
+""")
+
+    foot_w = _text_px(FOOTER, FOOTER_SCALE)
+    body.append(f"""
+// ---- footer hint (bottom) ----
+    sub w0, w24, #{foot_w}
+    lsr w0, w0, #1
+    lsr w13, w25, #3
+    sub w1, w25, w13
+    adr x2, s_foot
+    mov w3, #{FOOTER_SCALE}
+{_mov32("w4", C_FOOT)}
+    bl draw_text
+// ---- brand + slot line ----
+    mov w0, w20
+    lsr w13, w25, #4
+    sub w1, w25, w13
+    adr x2, s_brand
+    mov w3, #{BRAND_SCALE}
+{_mov32("w4", C_BRAND)}
+    bl draw_text
+// ---- display update ----
+    mov w0, #0
+    mov w1, #0
+    mov w2, w24
+    mov w3, w25
+    ldr x9, [x19, #{API_DISP_UPD}]
+    cbz x9, du_ret
+    blr x9
+du_ret:
+    ldr x28, [sp, #0x38]
+    ldr w27, [sp, #0x30]
+    ldr x22, [sp, #0x28]
+    ldr x21, [sp, #0x20]
+    ldr x20, [sp, #0x18]
+    ldr x19, [sp, #0x10]
+    ldp x29, x30, [sp], #0x50
+    ret
+""")
+    return "".join(body)
+
+
+def _emit_rodata(work_slot: str) -> str:
+    parts = ["\n    .balign 4\n"]
+    parts.append(f's_title:  .asciz "{TITLE.decode()}"\n')
+    parts.append(f's_foot:   .asciz "{FOOTER.decode()}"\n')
+    parts.append(f's_brand1: .asciz "{BRAND1.decode()}"\n')
+    parts.append(f's_brand2: .asciz "slot {work_slot}"\n')
+    parts.append(f's_brand:  .asciz "LK-FORGE SLOT UI  slot {work_slot}"\n')
+    parts.append("\n    .balign 16\n")
+    parts.append(_db_blob("font_tbl", FONT_8X16))
+    parts.append("\n")
+    return "".join(parts)
+
+
+def build_fbui_xaga_module(work_slot: str = "lk_a") -> bytes:
+    """Assemble the xaga fbui boot-menu slot module."""
+    if work_slot not in ("lk_a", "lk_b"):
+        raise ValueError(f"work_slot must be lk_a or lk_b, got {work_slot!r}")
+    src = "".join(
+        (
+            """
+entry:
+    stp x29, x30, [sp, #-0x60]!
+    stp x19, x20, [sp, #0x10]
+    stp x21, x22, [sp, #0x20]
+    stp x23, x24, [sp, #0x30]
+    stp x25, x26, [sp, #0x40]
+    stp x27, x28, [sp, #0x50]
+    mov x19, x2
+    mov w20, w3
+    mov w21, w4
+    ldr x9, [x19, #%d]
+    cbz x9, xg_ret0
+    ldr x22, [x9]
+    cbz x22, xg_ret0
+    ldr x23, [x22, #%d]
+    cbz x23, xg_ret0
+    ldr w24, [x22, #%d]
+    ldr w25, [x22, #%d]
+    cbz w24, xg_ret0
+    cbz w25, xg_ret0
+    lsl w26, w24, #%d
+    ldr x27, [x19, #%d]
+    cbz x27, xg_ret0
+
+    cmp w20, #1
+    b.eq xg_early
+    cmp w20, #4
+    b.eq xg_early                       // EVT_BOOT_BANNER: overlay after a stock repaint
+    cmp w20, #2
+    b.eq xg_logo
+    cmp w20, #3
+    b.eq xg_tick
+    b xg_ret0
+
+xg_logo:
+    str wzr, [x27, #%d]
+    mov w9, #1
+    str w9, [x27, #%d]
+    mov w0, #0
+    bl draw_ui
+    b xg_ret1
+
+xg_tick:
+    ldr w9, [x27, #%d]
+    cbz w9, xg_ret0
+    tst w21, #0x100
+    b.ne xg_ret1
+    and w10, w21, #0xff
+    ldr w9, [x27, #%d]
+    cmp w9, w10
+    b.eq xg_ret1
+    str w10, [x27, #%d]
+    mov w0, w9                          // old index
+    mov w1, w10                         // new index
+    bl repaint_sel
+    b xg_ret1
+
+xg_ret0:
+    mov w0, #0
+    b xg_epi
+xg_ret1:
+    mov w0, #1
+xg_epi:
+    ldp x27, x28, [sp, #0x50]
+    ldp x25, x26, [sp, #0x40]
+    ldp x23, x24, [sp, #0x30]
+    ldp x21, x22, [sp, #0x20]
+    ldp x19, x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x60
+    ret
+""" % (
+                API_GD_PTR, GD_FRAME_ADDR, GD_WIDTH, GD_HEIGHT,
+                2,  # lsl #2 == 4 bytes per pixel
+                API_UI_STATE,
+                UI_SEL_OFF, UI_DRAWN_OFF,
+                UI_DRAWN_OFF, UI_SEL_OFF, UI_SEL_OFF,
+            ),
+            _emit_helpers(),
+            _emit_early_badge(),
+            _emit_draw_ui(work_slot),
+            _emit_rodata(work_slot),
+        )
+    )
+    enc, _cnt = _KS.asm(src, 0)
+    if enc is None:
+        raise RuntimeError("failed to assemble fbui_xaga module")
+    return bytes(enc)
+
+
+__all__ = ["build_fbui_xaga_module"]
