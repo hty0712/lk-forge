@@ -44,7 +44,9 @@ from core.fbui_xaga import (  # noqa: E402
     API_BIO_READ,
     API_BIO_WRITE,
     API_INFO,
+    EVT_ISSUE_TICKET,
     EVT_REMOTE_CMD,
+    POLICY_MAX_TICKET,
     EXPDB_MAX_PAGES,
     EXPDB_PAGE_SIZE,
     EXPDB_RING_OFF,
@@ -175,6 +177,7 @@ EMU_STAGE_MAX = 0x10000
 
 WIDTH = 1080
 HEIGHT = 2460
+POLICY_OFF = MX.POLICY_OFF           # work slot POLICY page offset (0x7F0000)
 
 
 class Emu:
@@ -189,6 +192,8 @@ class Emu:
         self.infos: list[str] = []                       # fastboot_info lines
         self.bio_reads: list[tuple[int, int, int]] = []  # (off, len, returned)
         self.expdb_page: bytes = b""                     # served page content
+        self.policy_page: bytes = b""                    # served POLICY page
+        self.policy_writes: list[tuple[int, bytes]] = []  # (off, data) for 32 B writes
         self.expdb_read_ret: int | None = None           # None = len(page)
         self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         uc = self.uc
@@ -259,6 +264,8 @@ class Emu:
             off = u.reg_read(UC_ARM64_REG_X2)
             nbytes = u.reg_read(UC_ARM64_REG_X3)
             rec = bytes(u.mem_read(buf, nbytes))
+            if nbytes == 32:
+                self.policy_writes.append((off, rec))
             if nbytes == 16:
                 magic, mid, val = struct.unpack("<IIQ", rec)
                 if magic == BREADCRUMB_MAGIC:
@@ -274,7 +281,7 @@ class Emu:
             buf = u.reg_read(UC_ARM64_REG_X1)
             off = u.reg_read(UC_ARM64_REG_X2)
             nbytes = u.reg_read(UC_ARM64_REG_X3)
-            page = self.expdb_page
+            page = self.policy_page if off == POLICY_OFF else self.expdb_page
             n = min(nbytes, len(page))
             if n:
                 u.mem_write(buf, page[:n])
@@ -599,9 +606,11 @@ def main() -> int:
     if emu.px(WIDTH - 1, 2000) != far_before:
         failures.append("boot banner event must leave the rest of the screen alone")
 
-    # 12. other events decline (EVT 6/7 are unused; EVT 5 is RAM boot, below)
-    if emu.call(6, 0) != 0 or emu.call(7, 0) != 0:
-        failures.append("unrelated events must decline")
+    # 12. unknown events decline (EVT 0/8+ have no handler; evt 5 = RAM boot is
+    #     covered in case 13, evt 6 = ticket and evt 7 = remote diag below)
+    for evt in (0, 8, 9, 0xFF):
+        if emu.call(evt, 0) != 0:
+            failures.append(f"unknown event {evt} must decline")
 
     # 13. EVT_FASTBOOT_BOOT (5): stage the downloaded boot image for AVB
     # The slot loader passes arg in x4 as a full 64-bit value (a stack pointer on
@@ -794,6 +803,60 @@ def main() -> int:
     if emu.call(EVT_REMOTE_CMD, 0x100) != 0 or emu.infos:
         failures.append("remote expdb zero-byte read must decline")
 
+    # 15. EVT_ISSUE_TICKET (6): fail-closed read-verify-increment-write of POLICY
+    from core.policy import encode_policy, decode_policy
+    emu.policy_writes.clear(); emu.infos.clear(); emu.bio_opens.clear()
+
+    # 15a. valid POLICY with ticket 2 -> 3, page written back with a fresh CRC
+    emu.policy_page = encode_policy(flags=0x301, active_slot=1, boot_ticket=2)
+    if emu.call(EVT_ISSUE_TICKET, 2) != 1:
+        failures.append("ticket: valid POLICY must claim")
+    if len(emu.policy_writes) != 1:
+        failures.append(f"ticket: expected one write, got {emu.policy_writes}")
+    else:
+        off, data = emu.policy_writes[0]
+        dec = decode_policy(data)
+        if off != POLICY_OFF:
+            failures.append(f"ticket: wrote to {off:#x}, want {POLICY_OFF:#x}")
+        elif not dec["valid"] or dec["boot_ticket"] != 3:
+            failures.append(f"ticket: written page {dec}")
+        elif dec["flags"] != 0x301:
+            failures.append(f"ticket: flags clobbered -> {dec['flags']:#x}")
+    if emu.bio_opens != [b"lk_a"]:
+        failures.append(f"ticket: must open the work slot, got {emu.bio_opens}")
+
+    # 15b. saturation at POLICY_MAX_TICKET (no wrap-around)
+    emu.policy_page = encode_policy(flags=0x301, boot_ticket=POLICY_MAX_TICKET)
+    emu.policy_writes.clear()
+    if emu.call(EVT_ISSUE_TICKET, 2) != 1:
+        failures.append("ticket: saturated page must still claim")
+    elif decode_policy(emu.policy_writes[0][1])["boot_ticket"] != POLICY_MAX_TICKET:
+        failures.append(f"ticket: cap broken -> {decode_policy(emu.policy_writes[0][1])}")
+
+    # 15c. corrupt / missing / wrong-magic / wrong-version pages must not write
+    bad_pages = {
+        "bad crc": encode_policy(flags=0x301, boot_ticket=1)[:0x1C]
+                   + bytes([0xAA, 0xBB, 0xCC, 0xDD]),
+        "bad magic": b"XXXX" + encode_policy(flags=0x301, boot_ticket=1)[4:],
+        "bad version": encode_policy(flags=0x301, boot_ticket=1)[:4]
+                       + (2).to_bytes(4, "little")
+                       + encode_policy(flags=0x301, boot_ticket=1)[8:],
+        "empty": b"",
+    }
+    for label, blob in bad_pages.items():
+        emu.policy_writes.clear(); emu.policy_page = blob
+        rc = emu.call(EVT_ISSUE_TICKET, 2)
+        if rc != 0 or emu.policy_writes:
+            failures.append(f"ticket: {label} must decline without writing "
+                            f"(rc={rc}, writes={emu.policy_writes})")
+
+    # 15d. a short read declines too (page unreadable)
+    emu.policy_page = encode_policy(flags=0x301, boot_ticket=1)
+    emu.policy_writes.clear(); emu.expdb_read_ret = 16
+    if emu.call(EVT_ISSUE_TICKET, 2) != 0 or emu.policy_writes:
+        failures.append("ticket: short read must decline without writing")
+    emu.expdb_read_ret = None
+
     if failures:
         for f in failures:
             print(f"[FAIL] {f}")
@@ -811,7 +874,11 @@ def main() -> int:
         "[PASS] fbui_xaga remote diag: EVT7 PING/STATUS/UI_STATE, bounded "
         "expdb paging with ASCII sanitise"
     )
-    print("RESULT: PASS (fbui_xaga 3 suites)")
+    print(
+        "[PASS] fbui_xaga boot ticket: EVT6 fail-closed POLICY ticket "
+        "increment + saturation"
+    )
+    print("RESULT: PASS (fbui_xaga 4 suites)")
     return 0
 
 

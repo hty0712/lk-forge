@@ -56,7 +56,7 @@ slot_c/
 | `3` | `EVT_FASTBOOT_TICK` | Fastboot 非阻塞按键轮询；检测音量键边沿并更新 `UiState.sel`，双音量组合键返回 `2` |
 | `4` | `EVT_BOOT_BANNER` | 进入 Linux 之前；按 `POLICY_FLAG_MODE_BANNER` / `POLICY_FLAG_BOOT_BANNER` 决定是否输出启动横幅 |
 | `5` | `EVT_FASTBOOT_BOOT` | 收到 `fastboot boot` 载荷；参考实现校验完整 8 字节 `ANDROID!` 或 PE/COFF `MZ` + `PE\0\0`，经 `api->memalign(0x1000, size)` 拷贝；非法载荷调用 `api->fastboot_fail` 并返回 `0` |
-| `6` | `EVT_ISSUE_TICKET` | 签发一次性启动票据；读工作槽 `POLICY@0x7F0000`，验证魔数、版本与 IEEE CRC32 后递增 `boot_ticket`（上限 16）并回写，损坏页拒写 |
+| `6` | `EVT_ISSUE_TICKET` | 签发一次性启动票据；读工作槽 `POLICY@0x7F0000`，验证魔数、版本与 IEEE CRC32 后递增 `boot_ticket`（上限 16）并回写，损坏页拒写（xaga 的 `fbui_xaga` 槽模块按同一契约实现了 6/7 两个事件，镜像在 `cmd_reboot` 与 `cmd_reboot_recovery_common` 两处各挂一个派发器） |
 | `7` | `EVT_REMOTE_CMD` | 主机扩展遥控命令：`1`=PING、`2`=RESET_AB_RETRY（先验 `misc@0x800` 的 `BCAB` 魔数与旧 CRC32 再写回 `tries=7/7`；**无 `BCAB` 的机型不支持，直接跳过**）、`3`=STATUS、`4`=UI_STATE、`>=0x100`=带越界保护的 `expdb` 64 B 分页读取（页号上限由设备 ring 大小决定：各机都是分区末尾 2 MiB 窗口（`log_emmc_header` 在最后 4 KiB）→ 32768 页；xaga 的 `expdb` 分区 128 MiB、窗口基址 `0x7E00000`） |
 
 > [!NOTE]

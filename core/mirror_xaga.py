@@ -34,6 +34,10 @@ What this module emits (mirror = 镜区, zero business logic):
   8. L1 panic takeover @ bin 0xC00 (hooks `bl platform_halt` at the tail of
      `_panic`, bin 0x685E8): write the NONRST2 bootloader mark and reset instead
      of spinning forever without a watchdog.
+  9. L2 Orange-State delay @ bin 0x86C00 (hooks `bl spin(5000000)` in BOTH boot
+     warning screens, bins 0x5173C and 0x515B0): POLICY-gated 5 s -> 0.3 s.
+ 10. L2 reboot ticket @ bin 0x86D00 (hooks `bl platform_halt` at the end of
+     `cmd_reboot`, bin 0x7188): EVT_ISSUE_TICKET before `fastboot reboot`.
 
 Stage B1 intentionally does NOT wire the logo / tick (fastboot menu) entries, the
 `oem stg1` hot-update command, `fetch:` readback or RAM `fastboot boot`: those need
@@ -70,6 +74,8 @@ BIN_FBGATE = 0x00800             # 0x800..0xF00: L0 forced-fastboot gate
 FBGATE_MAX = 0x00F00 - BIN_FBGATE
 BIN_REMOTE = 0x00A00             # 0xA00..0xF00: `oem stg1 remote <hex>` -> EVT_REMOTE_CMD
 REMOTE_MAX = 0x00F00 - BIN_REMOTE
+BIN_ORANGE_DELAY = 0x86C00       # 0x86C00..0x87000: L2 Orange-State delay shortening
+ORANGE_DELAY_MAX = 0x87000 - BIN_ORANGE_DELAY
 BIN_PANIC_TRAP = 0x00C00         # 0xC00..0xF00: L1 panic takeover -> diag fastboot
 PANIC_TRAP_MAX = 0x00F00 - BIN_PANIC_TRAP
 MTK_WDT_NONRST2_BOOT_BOOTLOADER = 3   # wdt.h: fastboot_check() looks for exactly this
@@ -80,6 +86,8 @@ BIN_DPUTC = 0x8691C              # 0x8691C..0x86B00 (484 B max): dputc + banner 
 DPUTC_MAX = 0x86B00 - BIN_DPUTC
 BIN_RBTICKET = 0x86B00           # 0x86B00..0x86B40 (64 B max)
 RBTICKET_MAX = 0x86B40 - BIN_RBTICKET
+BIN_RBTICKET2 = 0x86D00          # 0x86D00..0x87000: `fastboot reboot` ticket dispatch
+RBTICKET2_MAX = 0x87000 - BIN_RBTICKET2
 BIN_STG1 = 0x0187C               # 0x187C..0x1AD4: oem stg1 register + handler
 STG1_MAX = 0x2400 - BIN_STG1
 BIN_FETCH = 0x01D00              # 0x1D00..0x2400: `fetch:` partition readback handler
@@ -114,6 +122,8 @@ BIN_DPUTC_CALL = 0x84888         # __debug_stdio_write: bl platform_dputc
 BIN_DPUTC_ORIG = 0x1CF00
 BIN_RBTICKET_CALL = 0x067E0      # cmd_reboot_recovery_common: bl mtk_wdt_set_restart_reason
 BIN_RBTICKET_ORIG = 0x39880
+BIN_RBTICKET2_CALL = 0x07188     # cmd_reboot (`fastboot reboot`): bl platform_halt(REBOOT, POR)
+BIN_RBTICKET2_ORIG = 0x1D040     # == platform_halt
 BIN_GUARD_FLASH_CALL = 0x0915C   # cmd_flash_bio: bl get_dl_policy
 BIN_GUARD_ERASE_CALL = 0x08650   # cmd_erase_bio: bl get_dl_policy
 BIN_GUARD_ORIG_FN = 0x08620      # get_dl_policy
@@ -131,6 +141,10 @@ BIN_PANIC_HALT_ORIG = 0x1D040    # == BIN_MTK_HALT
 BIN_GET_BOOT_MODE = 0x0AEE0      # get_boot_mode(void) -> g_boot_mode byte
 BIN_G_BOOT_MODE = 0x0F325C       # g_boot_mode (1 B, .bss)
 BIN_ORANGE_WDT_CALL = 0x51730    # Orange-State boot warning: bl wdt kick, just before the 5 s delay
+BIN_ORANGE_DELAY_CALL = 0x5173C  # Orange-State screen (state==2): bl spin(5 s)
+BIN_ORANGE_DELAY_CALL2 = 0x515B0 # the other warning screen (state 1/3): bl spin(5 s)
+BIN_SPIN = 0x68540               # spin(uint32_t usecs) -- lib/debug/debug.c
+ORANGE_SHORT_US = 300000         # 0.3 s when lk-forge owns the boot UI (POLICY SLOT_EXEC)
 BIN_WDT_KICK = 0x399E0           # mtk_wdt kick helper used by the warning screens
 
 # ---------------------------------------------------------------- LK primitives
@@ -772,6 +786,47 @@ reboot_ticket_dispatch:
     return code
 
 
+def build_reboot_ticket_dispatch2(slot_dispatch_bin: int) -> bytes:
+    """Assemble the `fastboot reboot` ticket dispatcher at bin@BIN_RBTICKET2.
+
+    `cmd_reboot` ends with `platform_halt(HALT_ACTION_REBOOT, HALT_REASON_POR)`
+    (bin 0x7188).  Hooking that call site lets a slot module issue one boot
+    ticket (`EVT_ISSUE_TICKET`) on the way out, which is what makes the L0 gate
+    usable: with `FLAG_AUTO_BOOT` clear the gate only lets a boot through when
+    `POLICY.boot_ticket > 0`, so "I am in fastboot and I say reboot" has to buy
+    exactly that one boot.  Without this hook the gate would bounce the device
+    straight back to fastboot and `fastboot reboot` would look broken.
+
+    The trampoline preserves both platform_halt arguments (w0 = action,
+    w1 = reason), dispatches EVT_ISSUE_TICKET (6) with arg 0, then replays the
+    stock call.  platform_halt never returns -- the trailing `b .` only exists so
+    a broken stub cannot fall through into the caller's `udf` padding.
+    """
+    src = f"""
+reboot_ticket_dispatch2:
+    stp x29, x30, [sp, #-0x20]!
+    stp x19, x20, [sp, #0x10]
+    mov w19, w0                           // HALT_ACTION_REBOOT (1)
+    mov w20, w1                           // HALT_REASON_POR   (1)
+    mov w0, #0                            // arg = 0 (unused by EVT 6)
+    mov w3, #6                            // EVT_ISSUE_TICKET
+    bl  #{ALIAS + slot_dispatch_bin}      // fail-closed no-op when loaded != 1
+    mov w0, w19
+    mov w1, w20
+    ldp x19, x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x20
+    b   #{ALIAS + BIN_MTK_HALT}           // stock reboot (does not return)
+"""
+    enc, _ = _KS.asm(src, addr=ALIAS + BIN_RBTICKET2)
+    if enc is None:
+        raise RuntimeError("failed to assemble reboot_ticket_dispatch2")
+    code = bytes(enc)
+    if len(code) > RBTICKET2_MAX:
+        raise ValueError(
+            f"reboot_ticket_dispatch2 {len(code)} B > {RBTICKET2_MAX} B")
+    return code
+
+
 def build_stg1(expdb_part_size: int = EXPDB_PART_SIZE) -> bytes:
     """Assemble the `oem stg1` register trampoline + handler at bin@BIN_STG1.
 
@@ -1287,6 +1342,61 @@ banner_hook:
     if enc is None:
         raise RuntimeError("failed to assemble banner_hook")
     return bytes(enc)
+
+
+def build_orange_delay_hook(work_slot: str = DEFAULT_WORK_SLOT) -> bytes:
+    """Assemble the L2 Orange-State warning delay hook at bin@BIN_ORANGE_DELAY.
+
+    The boot-state warning (bin 0x516C0) clears the screen, prints its text,
+    kicks the watchdog and then sleeps 5 s (`bl spin(5000000)`).  That 5 s is the
+    slowest single step of every cold boot on an open (Orange-State) device, and
+    on a forge'd device the slot module already repaints its own badge over that
+    screen (EVT_BOOT_BANNER), so the wait buys nothing.
+
+    The hook replaces the `bl spin` call and picks the delay from POLICY:
+
+      * POLICY unreadable / invalid (-1) or without FLAG_SLOT_EXEC (bit0) ->
+        replay the stock delay we were handed (5 s): a device that is not running
+        a slot module keeps stock behaviour exactly;
+      * POLICY valid with FLAG_SLOT_EXEC -> ORANGE_SHORT_US (0.3 s), so the
+        warning text still flashes while the boot no longer waits 5 s.
+
+    Fail-closed direction: any doubt about POLICY means "keep the long delay".
+    """
+    work_slot = normalize_slot(work_slot)
+    src = f"""
+orange_delay_hook:                     // w0 = stock delay (usecs) from the caller
+    stp x29, x30, [sp, #-0x20]!
+    stp x19, x20, [sp, #0x10]
+    mov w19, w0                        // remember the stock 5 s
+    adr x0, s_slot
+    bl #{ALIAS + BIN_GUARD_POL}        // x0 = POLICY flags or -1
+    cmn x0, #1
+    b.eq od_stock
+    tst w0, #1                         // FLAG_SLOT_EXEC
+    b.eq od_stock
+    movz w0, #{ORANGE_SHORT_US & 0xFFFF}     // mov cannot encode 300000
+    movk w0, #{(ORANGE_SHORT_US >> 16) & 0xFFFF}, lsl #16
+    b od_go
+od_stock:
+    mov w0, w19
+od_go:
+    bl #{ALIAS + BIN_SPIN}
+    ldp x19, x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x20
+    ret
+
+    .balign 4
+s_slot: .asciz "{work_slot}"
+    .balign 4
+"""
+    enc, _ = _KS.asm(src, addr=ALIAS + BIN_ORANGE_DELAY)
+    if enc is None:
+        raise RuntimeError("failed to assemble orange_delay_hook")
+    blob = bytes(enc)
+    if len(blob) > ORANGE_DELAY_MAX:
+        raise ValueError(f"orange_delay_hook {len(blob)} B > {ORANGE_DELAY_MAX} B")
+    return blob
 
 
 def build_fbboot_hook(slot_dispatch_bin: int, hook_bin: int) -> bytes:
@@ -1859,6 +1969,33 @@ def emit_all_xaga_patches(
         "write": menu_blob.hex(),
     }
     fbboot_blob = build_fbboot_hook(slot_dispatch_bin, BIN_FBOOT)
+    rbticket2 = build_reboot_ticket_dispatch2(slot_dispatch_bin)
+    out["reboot_ticket2_0x86D00"] = {
+        "body_off": BIN_RBTICKET2,
+        "expect": bytes(len(rbticket2)).hex(),
+        "write": rbticket2.hex(),
+    }
+    out["reboot_ticket2_hook"] = {
+        "body_off": BIN_RBTICKET2_CALL,
+        "expect": _enc_bl(BIN_RBTICKET2_CALL, BIN_RBTICKET2_ORIG).hex(),
+        "write": _enc_bl(BIN_RBTICKET2_CALL, BIN_RBTICKET2).hex(),
+    }
+    orange_blob = build_orange_delay_hook(work_slot=work_slot)
+    out["orange_delay_0x86C00"] = {
+        "body_off": BIN_ORANGE_DELAY,
+        "expect": bytes(len(orange_blob)).hex(),
+        "write": orange_blob.hex(),
+    }
+    out["orange_delay_patch"] = {
+        "body_off": BIN_ORANGE_DELAY_CALL,
+        "expect": _enc_bl(BIN_ORANGE_DELAY_CALL, BIN_SPIN).hex(),
+        "write": _enc_bl(BIN_ORANGE_DELAY_CALL, BIN_ORANGE_DELAY).hex(),
+    }
+    out["orange_delay_patch2"] = {
+        "body_off": BIN_ORANGE_DELAY_CALL2,
+        "expect": _enc_bl(BIN_ORANGE_DELAY_CALL2, BIN_SPIN).hex(),
+        "write": _enc_bl(BIN_ORANGE_DELAY_CALL2, BIN_ORANGE_DELAY).hex(),
+    }
     panic_blob = build_panic_trap()
     out["panic_trap_0xC00"] = {
         "body_off": BIN_PANIC_TRAP,

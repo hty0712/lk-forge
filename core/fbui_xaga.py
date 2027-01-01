@@ -77,7 +77,9 @@ MENU_LABEL_OFF = 0x08
 # module parks its RAM-boot state there (`scratch(reg)` in _emit_fbboot),
 # addressed through the arena alignment instead of a stored pointer.
 EVT_FASTBOOT_BOOT = 5
+EVT_ISSUE_TICKET = 6
 EVT_REMOTE_CMD = 7
+POLICY_MAX_TICKET = 16               # same cap as the cross-arch slot_c module
 
 # ---- L1 remote diagnostics (EVT_REMOTE_CMD) --------------------------------
 REMOTE_CMD_PING = 1
@@ -784,6 +786,120 @@ s_fb_alloc: .asciz "LKF: boot stage"
 """
 
 
+def _emit_ticket() -> str:
+    """EVT_ISSUE_TICKET (6): read-verify-increment-write POLICY.boot_ticket.
+
+    xaga's mirror dispatches this whenever the stock reboot-to-fastboot /
+    reboot-to-recovery path sets its restart reason, so a reboot issues the
+    one-shot ticket the L0 gate (`build_fbgate`) needs to let the *next* boot
+    proceed.  Same fail-closed contract as `slot_c`'s handler:
+
+      * the work slot's POLICY page (32 B @0x7F0000) must be readable, carry
+        magic "PLCY" + version 1, and its IEEE CRC32 over bytes[0:0x1C] must
+        match -- anything else declines (return 0) and writes nothing;
+      * boot_ticket (u32 @+0x10) saturates at POLICY_MAX_TICKET (16);
+      * the page is written back with a recomputed CRC32; a short write means
+        the ticket never landed -> decline (return 0), never claim success.
+
+    The mirror passes the restart mode in arg (not a partition name), so the
+    work slot is the module's own `s_slot_name`.
+    """
+    return f"""
+xg_ticket:
+    stp x29, x30, [sp, #-0x50]!
+    mov x29, sp
+    ldr x9, [x19, #{API_BIO_OPEN}]
+    cbz x9, xgt_bad
+    adr x0, s_slot_name
+    blr x9
+    cbz x0, xgt_bad
+    mov x20, x0                         // handle
+    mov x0, x20
+    mov x1, sp
+    {_mov32("w2", 0x7F0000)}
+    mov w3, #32
+    ldr x9, [x19, #{API_BIO_READ}]
+    cbz x9, xgt_close_bad
+    blr x9
+    cmp x0, #32
+    b.ne xgt_close_bad
+    ldr w8, [sp, #0x00]                 // magic "PLCY"
+    movz w9, #0x4C50
+    movk w9, #0x5943, lsl #16
+    cmp w8, w9
+    b.ne xgt_close_bad
+    ldr w8, [sp, #0x04]                 // version == 1
+    cmp w8, #1
+    b.ne xgt_close_bad
+    mov x0, sp
+    mov w1, #0x1C
+    bl xg_crc32
+    ldr w9, [sp, #0x1C]
+    cmp w0, w9
+    b.ne xgt_close_bad
+    ldr w10, [sp, #0x10]                // boot_ticket
+    cmp w10, #{POLICY_MAX_TICKET}
+    b.hs xgt_store
+    add w10, w10, #1
+xgt_store:
+    str w10, [sp, #0x10]
+    mov x0, sp
+    mov w1, #0x1C
+    bl xg_crc32
+    str w0, [sp, #0x1C]
+    mov x0, x20
+    mov x1, sp
+    {_mov32("w2", 0x7F0000)}
+    mov w3, #32
+    ldr x9, [x19, #{API_BIO_WRITE}]
+    cbz x9, xgt_close_bad
+    blr x9
+    mov x22, x0
+    mov x0, x20
+    ldr x9, [x19, #{API_BIO_CLOSE}]
+    cbz x9, xgt_bad
+    blr x9
+    cmp x22, #32
+    b.ne xgt_bad
+    mov w0, #1
+    ldp x29, x30, [sp], #0x50
+    b xg_epi
+xgt_close_bad:
+    mov x0, x20
+    ldr x9, [x19, #{API_BIO_CLOSE}]
+    cbz x9, xgt_bad
+    blr x9
+xgt_bad:
+    mov w0, #0
+    ldp x29, x30, [sp], #0x50
+    b xg_epi
+
+// w0 = IEEE 802.3 CRC32(x0 = buf, w1 = len); clobbers x0..x6
+xg_crc32:
+    mvn w2, wzr
+    movz w5, #0x8320
+    movk w5, #0xEDB8, lsl #16
+    cbz w1, xgc_done
+xgc_byte:
+    ldrb w3, [x0], #1
+    eor w2, w2, w3
+    mov w4, #8
+xgc_bit:
+    and w6, w2, #1
+    lsr w2, w2, #1
+    cbz w6, xgc_nobit
+    eor w2, w2, w5
+xgc_nobit:
+    subs w4, w4, #1
+    b.ne xgc_bit
+    subs w1, w1, #1
+    b.ne xgc_byte
+xgc_done:
+    mvn w0, w2
+    ret
+"""
+
+
 def _emit_remote() -> str:
     """EVT_REMOTE_CMD (7): PING / STATUS / UI_STATE / expdb page (L1 host diag).
 
@@ -1072,6 +1188,8 @@ entry:
     b.eq xg_fbboot
     cmp w20, #%d
     b.eq xg_remote
+    cmp w20, #%d
+    b.eq xg_ticket
     b xg_ret0
 
 xg_logo:
@@ -1116,12 +1234,14 @@ xg_epi:
                 API_UI_STATE,
                 EVT_FASTBOOT_BOOT,      # dispatch: cmp w20, #EVT_FASTBOOT_BOOT
                 EVT_REMOTE_CMD,         # dispatch: cmp w20, #EVT_REMOTE_CMD
+                EVT_ISSUE_TICKET,       # dispatch: cmp w20, #EVT_ISSUE_TICKET
                 UI_SEL_OFF, UI_DRAWN_OFF,
                 UI_DRAWN_OFF, UI_SEL_OFF, UI_SEL_OFF,
             ),
             _emit_helpers(),
             _emit_early_badge(),
             _emit_fbboot(stage_min, stage_max, work_slot),
+            _emit_ticket(),
             _emit_remote(),
             _emit_draw_ui(work_slot),
             _emit_rodata(work_slot),

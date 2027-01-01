@@ -17,6 +17,7 @@ Runs three self-contained suites against a local xaga base image (never a device
   J. remote cmd    -- `oem stg1 remote 0x<hex>`: strict parse + EVT_REMOTE_CMD.
   K. panic takeover-- `_panic`'s platform_halt(HALT) call -> log marker + NONRST2
                       fastboot mark + SW reset (no more watchdog-less spin).
+  L. orange delay  -- POLICY-gated shortening of the 5 s boot-state warning wait.
 
 Usage:
     python verify/emu_xaga.py --img /path/to/lk-fix12-verified.img
@@ -1412,6 +1413,133 @@ def suite_panic(payload: bytes) -> list[str]:
     return failures
 
 
+# ------------------------------------------------ suite L: Orange delay hook
+def suite_orange(payload: bytes) -> list[str]:
+    """L2 Orange-State delay: POLICY SLOT_EXEC -> 0.3 s, otherwise stock 5 s."""
+    failures: list[str] = []
+    log: list[tuple] = []
+    st = {"flags": 0x301}
+
+    want = MX._enc_bl(MX.BIN_ORANGE_DELAY_CALL, MX.BIN_ORANGE_DELAY).hex()
+    got = payload[MX.BIN_ORANGE_DELAY_CALL:MX.BIN_ORANGE_DELAY_CALL + 4].hex()
+    if got != want:
+        failures.append(f"orange: call site 0x{MX.BIN_ORANGE_DELAY_CALL:X} is "
+                        f"{got}, want {want}")
+    if MX.BIN_ORANGE_DELAY + 0x100 > 0x87000:
+        failures.append("orange: hook leaves the cave C tail")
+    # BOTH warning screens must be hooked (state==2 at 0x5173C, state 1/3 at 0x515B0)
+    for site in (MX.BIN_ORANGE_DELAY_CALL, MX.BIN_ORANGE_DELAY_CALL2):
+        w = MX._enc_bl(site, MX.BIN_ORANGE_DELAY).hex()
+        g = payload[site:site + 4].hex()
+        if g != w:
+            failures.append(f"orange: call site 0x{site:X} is {g}, want {w}")
+
+    uc = _new_uc(payload)
+
+    def hook(u, address, size, _ud):
+        if address == ALIAS + MX.BIN_GUARD_POL:
+            log.append(("policy", _cstr(u, u.reg_read(UC_ARM64_REG_X0)).decode()))
+            u.reg_write(UC_ARM64_REG_X0, st["flags"] & 0xFFFFFFFFFFFFFFFF)
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_SPIN:
+            log.append(("spin", u.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF))
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+
+    uc.hook_add(UC_HOOK_CODE, hook)
+
+    def call(stock_us: int) -> list[tuple]:
+        log.clear()
+        uc.reg_write(UC_ARM64_REG_X0, stock_us)
+        uc.reg_write(UC_ARM64_REG_SP, STACK - 0x100)
+        uc.reg_write(UC_ARM64_REG_LR, STACK - 0x1000)
+        uc.emu_start(ALIAS + MX.BIN_ORANGE_DELAY, STACK - 0x1000, count=4000)
+        return list(log)
+
+    stock = 0x4C4B40                      # what the warning function loads
+
+    # 1. POLICY valid + FLAG_SLOT_EXEC -> short delay, work slot label used
+    st["flags"] = 0x301
+    if call(stock) != [("policy", "lk_a"), ("spin", MX.ORANGE_SHORT_US)]:
+        failures.append(f"orange: SLOT_EXEC -> {log}")
+
+    # 2. POLICY valid but slot exec off -> stock 5 s
+    st["flags"] = 0x300
+    if call(stock) != [("policy", "lk_a"), ("spin", stock)]:
+        failures.append(f"orange: no SLOT_EXEC -> {log}")
+
+    # 3. POLICY invalid (-1) -> stock 5 s (fail-closed: keep the long delay)
+    st["flags"] = 0xFFFFFFFFFFFFFFFF
+    if call(stock) != [("policy", "lk_a"), ("spin", stock)]:
+        failures.append(f"orange: invalid POLICY -> {log}")
+
+    # 4. the short delay must really be shorter than stock, and nonzero
+    if not (0 < MX.ORANGE_SHORT_US < stock):
+        failures.append(f"orange: ORANGE_SHORT_US {MX.ORANGE_SHORT_US} out of range")
+
+    # 5. `fastboot reboot` ticket dispatch: EVT 6 before the stock platform_halt
+    uc2 = _new_uc(payload)
+    log2: list[tuple] = []
+    slot_entry = ARENA + 0x10
+    st2 = {"slot_ret": 1, "loaded": 1}
+
+    def hook2(u, address, size, _ud):
+        if address == slot_entry:
+            log2.append(("slot", u.reg_read(UC_ARM64_REG_X3) & 0xFFFFFFFF,
+                         u.reg_read(UC_ARM64_REG_X4) & 0xFFFFFFFF))
+            u.reg_write(UC_ARM64_REG_X0, st2["slot_ret"])
+            u.reg_write(UC_ARM64_REG_PC, u.reg_read(UC_ARM64_REG_LR))
+        elif address == ALIAS + MX.BIN_MTK_HALT:
+            log2.append(("halt", u.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF,
+                         u.reg_read(UC_ARM64_REG_X1) & 0xFFFFFFFF))
+            u.emu_stop()
+
+    uc2.mem_map(ARENA, 0x2000)
+    uc2.hook_add(UC_HOOK_CODE, hook2)
+
+    def set_ui(loaded: int, magic: bool = True):
+        ui = bytearray(0x48)
+        struct.pack_into("<I", ui, 0x00, loaded)
+        struct.pack_into("<Q", ui, 0x20, ARENA)
+        struct.pack_into("<Q", ui, 0x28, slot_entry)
+        struct.pack_into("<I", ui, 0x30, 0x40)
+        if magic:
+            struct.pack_into("<Q", ui, MX.UI_MAGIC_OFF, MX.UI_STATE_MAGIC)
+        uc2.mem_write(MX.VA_UI_STATE, bytes(ui))
+
+    def call_reboot() -> list[tuple]:
+        log2.clear()
+        uc2.reg_write(UC_ARM64_REG_X0, 1)          # HALT_ACTION_REBOOT
+        uc2.reg_write(UC_ARM64_REG_X1, 1)          # HALT_REASON_POR
+        uc2.reg_write(UC_ARM64_REG_SP, STACK - 0x100)
+        uc2.reg_write(UC_ARM64_REG_LR, STACK - 0x1000)
+        uc2.emu_start(ALIAS + MX.BIN_RBTICKET2, STACK - 0x1000, count=4000)
+        return list(log2)
+
+    st2["slot_ret"] = 1
+    set_ui(1)
+    if call_reboot() != [("slot", 6, 0), ("halt", 1, 1)]:
+        failures.append(f"rbticket2: slot path -> {log2}")
+
+    set_ui(2)                                     # slot not loaded: still resets
+    if call_reboot() != [("halt", 1, 1)]:
+        failures.append(f"rbticket2: loaded=2 -> {log2}")
+
+    set_ui(1, magic=False)                        # stale UI_STATE: still resets
+    if call_reboot() != [("halt", 1, 1)]:
+        failures.append(f"rbticket2: stale UI_STATE -> {log2}")
+
+    # the call site must really be our trampoline
+    want2 = MX._enc_bl(MX.BIN_RBTICKET2_CALL, MX.BIN_RBTICKET2).hex()
+    got2 = payload[MX.BIN_RBTICKET2_CALL:MX.BIN_RBTICKET2_CALL + 4].hex()
+    if got2 != want2:
+        failures.append(f"rbticket2: call site 0x{MX.BIN_RBTICKET2_CALL:X} is "
+                        f"{got2}, want {want2}")
+
+    print(f"[{'PASS' if not failures else 'FAIL'}] suite L: Orange-State delay "
+          f"+ reboot ticket hook (8 cases)")
+    return failures
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="xaga mirror offline emulation checks")
     ap.add_argument("--img", default=os.environ.get("LK_FORGE_XAGA_IMG", ""),
@@ -1426,7 +1554,7 @@ def main(argv: list[str] | None = None) -> int:
                 + suite_menu(payload) + suite_banner(payload)
                 + suite_fetch(payload) + suite_fbboot(payload)
                 + suite_fbgate(payload) + suite_remote(payload)
-                + suite_panic(payload))
+                + suite_panic(payload) + suite_orange(payload))
     if failures:
         for f in failures:
             print("  FAIL:", f)
@@ -1434,7 +1562,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print("RESULT: PASS (xaga mirror: guard 10 + loader 4 + events 7 + stg1 8 "
           "+ menu 7 + banner 3 + fetch 17 + boot 4 + gate 27 + remote 19 "
-          "+ panic 2)")
+          "+ panic 2 + orange 8)")
     return 0
 
 

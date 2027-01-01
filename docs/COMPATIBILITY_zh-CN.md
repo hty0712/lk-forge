@@ -77,10 +77,11 @@ BootROM -> Preloader (BL2) -> Little Kernel (LK) -> Linux / Fastboot
 | 机型 | 平台 / LK | Profile | 已验证能力 |
 |---|---|---|---|
 | **iQOO Z8** | MT6896 · ARM64 LK2 · A/B | `profiles/devices/vivo/iqoo-z8/fw/os5-v24.toml` | L0–L3 全套：写守卫、`oem stg1` + SLTX、`fetch:` 回读、Classic ABL / Deep Space Aurora 槽区、RAM `fastboot boot`、`.efi` UEFI 交棒 |
-| **小米 xaga**（Redmi Note 11T Pro） | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | 写守卫 + `expdb` 日志、**L0 强制 fastboot 门**（`mt_boot_init` 的 `get_boot_mode()` 决策点，fail-closed）、`oem stg1` + SLTX、`oem stg1 remote` 遥控诊断（PING / STATUS / UI_STATE / `expdb` 64 B 分页）、**panic 接管**（`_panic` → 打 fastboot 标记 + 软复位，不再空转等看门狗；现场留在 expdb）、开机菜单 `fbui_xaga` 槽区（含 early/警示屏角标）、`fetch:` 回读、RAM `fastboot boot`（走 `AvbOps->get_preloaded_partition`）；**无 UEFI 栈，不支持 `.efi` 交棒** |
+| **小米 xaga**（Redmi Note 11T Pro） | MT6895 · ARM64 LK2 · A/B | `profiles/devices/xiaomi/xaga/fw/fix12.toml` | 写守卫 + `expdb` 日志、**L0 强制 fastboot 门**（`mt_boot_init` 的 `get_boot_mode()` 决策点，fail-closed）、`oem stg1` + SLTX、`oem stg1 remote` 遥控诊断（PING / STATUS / UI_STATE / `expdb` 64 B 分页）、**panic 接管**（`_panic` → 打 fastboot 标记 + 软复位，不再空转等看门狗；现场留在 expdb）、**L2**：`EVT_ISSUE_TICKET` 票据签发（`fastboot reboot` 时给 `POLICY.boot_ticket` +1，配合强制门做“一次放行、异常即回 fastboot”）、Orange 警示屏 5 s → 0.3 s（按 `FLAG_SLOT_EXEC` 门控）、开机菜单 `fbui_xaga` 槽区（含 early/警示屏角标）、`fetch:` 回读、RAM `fastboot boot`（走 `AvbOps->get_preloaded_partition`）；**无 UEFI 栈，不支持 `.efi` 交棒** |
 
 > xaga 的原厂 LK 走 `mt_boot → boot_linux_fdt`，镜像里没有 UEFI 加载器；它的 RAM
 > `fastboot boot` 也不需要合成 AVB 尾（机器处于 Orange-State 启动态时校验错误已被容忍）。
+> xaga 的票据与警示延时都受 `POLICY` 门控：`fastboot reboot` 走的是 `cmd_reboot`，钩子在那里派发 `EVT_ISSUE_TICKET(6)`，槽区读-验-加-写 `POLICY@0x7F0000`（自带的 IEEE CRC32，坏页/短写一律拒写）；警示屏两块（state==2 与 1/3）的 `bl spin(5000000)` 都被同一个钩子接管，`FLAG_SLOT_EXEC` 置位才降到 0.3 s，否则照原样等 5 s。实测 `fastboot reboot` → adb 可见：0.3 s 档 22~23 s，5 s 档 26~27 s（三轮 A/B）。
 > xaga 的 panic 接管挂在 `_panic()` 末尾那次 `bl platform_halt(HALT, SW_PANIC)`：改成写
 > `NONRST2_BOOT_BOOTLOADER` 标记再 `platform_halt(REBOOT, SW_RESET)` —— 原厂在 `mt_boot_entry()`
 > 调过 `mtk_wdt_config(0)` 后 panic 会关中断空转、没有看门狗，机器只能长按电源恢复；接管后立刻复位

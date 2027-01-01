@@ -555,6 +555,46 @@ expect_bytes = "0000000000000000000000000000000000000000000000000000000000000000
 write_bytes  = "fd7bbea9f30b00f9f303002ae003132a4300805262130294a0000035e003132af30b40f9fd7bc2a866250014e003132af30b40f9fd7bc2a8c0035fd6fd7bbea9f30b00f9f303002ae003132a6300805253130294c0feff35e003132af30b40f9fd7bc2a857250014fd7bbea9f30b00f9f303002a600218326300805248130294e003132aa77e0094f30b40f9fd7bc2a8c0035fd6"
 
 [[patch]]
+name         = "reboot_ticket2_0x86D00"
+container    = "lk"
+body_off     = 0x86D00
+file         = 0x1EAFC0
+expect_bytes = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+write_bytes  = "fd7bbea9f35301a9f303002af403012a00008052c300805221ffff97e003132ae103142af35341a9fd7bc2a8c558fe17"
+
+[[patch]]
+name         = "reboot_ticket2_hook"
+container    = "lk"
+body_off     = 0x7188
+file         = 0x16B448
+expect_bytes = "ae570094"
+write_bytes  = "defe0194"
+
+[[patch]]
+name         = "orange_delay_0x86C00"
+container    = "lk"
+body_off     = 0x86C00
+file         = 0x1EAEC0
+expect_bytes = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+write_bytes  = "fd7bbea9f35301a9f303002ac0010010cae5fd971f0400b1c00000541f00007280000054007c92528000a07202000014e003132a4386ff97f35341a9fd7bc2a8c0035fd66c6b5f6100000000"
+
+[[patch]]
+name         = "orange_delay_patch"
+container    = "lk"
+body_off     = 0x5173C
+file         = 0x1B59FC
+expect_bytes = "815b0094"
+write_bytes  = "31d50094"
+
+[[patch]]
+name         = "orange_delay_patch2"
+container    = "lk"
+body_off     = 0x515B0
+file         = 0x1B5870
+expect_bytes = "e45b0094"
+write_bytes  = "94d50094"
+
+[[patch]]
 name         = "panic_trap_0xC00"
 container    = "lk"
 body_off     = 0xC00
